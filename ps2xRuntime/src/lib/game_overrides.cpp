@@ -1,5 +1,8 @@
 #include "ps2_waitprof.h"   // [waitprof]
 #include "runtime/ps2_statesync.h"   // [statesync]
+#if defined(PS2X_HAVE_ARXR)
+extern "C" void ps2xArXrCloseForExit();   // [arexit] ar_xr.cpp: the headset session closed before a self-restart
+#endif
 extern "C" bool ps2xAudioFeedOn();   // [rollback] ps2_runtime.cpp: false while re-simulating / fast-forwarding (no device feed)
 #include "ps2_runtime_macros.h"
 #include "game_overrides.h"
@@ -17,6 +20,7 @@ extern std::atomic<uint32_t> g_ps2FmvActive;
 extern std::atomic<bool> g_ps2xStreamStarted;   // ps2_audio.cpp: the first music PCM or movie demux ([turbo])
 extern std::atomic<int> g_ps2xAfsTocsLoaded;    // Kernel/Stubs/CD.cpp [afstoc]: AFS tables of contents read completely
 extern std::atomic<bool> g_ps2xAfsTocBusy;
+extern "C" [[noreturn]] void ps2xHardExit(int code);   // main.cpp [arexit]: ends the process without the DLLs' detach (it hung)
 extern "C" double ps2xAfsTocStallSec();          // Kernel/Stubs/CD.cpp [afstoc]: seconds the table being read has had no sector
 extern "C" const char *ps2xExeDirC();             // main.cpp
 extern std::atomic<uint32_t> g_ps2ForceSkipFrames;   // [skipforce] countdown poked by the FMV override
@@ -6353,7 +6357,12 @@ namespace
             const std::string flag = std::string(xd) + "/ar-restart.flag";
             if (FILE *fp = std::fopen(flag.c_str(), "w")) { std::fputs("The game's music did not load -- starting the game again.", fp); std::fclose(fp); }
         }
-        std::_Exit(42);
+#if defined(PS2X_HAVE_ARXR)
+        // [arexit] the headset session first, as every other self-restart does: without it this process hung in the kernel
+        // (23.11.) and the copy start-ar.ps1 started next found it still holding the game ([aronce]) -- "the game has ended"
+        ps2xArXrCloseForExit();
+#endif
+        ps2xHardExit(42);
     }
 
     // [turbo] PS2X_TURBO=<n>: the boot (logos, opening movie, title) runs at n x real time -- the vblank worker

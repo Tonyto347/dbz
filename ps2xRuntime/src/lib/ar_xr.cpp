@@ -20,6 +20,7 @@
 #include <vector>
 
 extern "C" const char *ps2xExeDirC();   // main.cpp
+extern "C" [[noreturn]] void ps2xHardExit(int code);   // main.cpp [arexit]: ends the process without the DLLs' detach (it hung)
 #if defined(_WIN32)
 #if !defined(_WINUSER_)
 extern "C" __declspec(dllimport) int __stdcall MessageBoxA(struct HWND__ *, const char *, const char *, unsigned int);   // (user32; windows.h comes in through Granite's logging.hpp today -- these only cover it going away)
@@ -49,6 +50,7 @@ extern "C" bool (*ps2xExtraPad)(int port, uint16_t *buttons, uint8_t *lx, uint8_
 
 namespace arxr
 {
+    [[noreturn]] void fail(const char *m);   // [arfail] below; the room check ([arlayout] one room) uses it
     namespace
     {
         struct State
@@ -800,6 +802,25 @@ namespace arxr
                     g.planes.clear(); g.planeUuids.clear(); g.layoutStage = 0; return;
                 }
             }
+            else if (!tris.empty() && g.roomCount == 1)
+            {   // [arwhere] ONE Space Setup room: it was taken without a look (23.11.: the player moved to another place, set
+                // up nothing there, and the fight was laid out in the room left behind -- walls and desk where there are
+                // none). The headset never scans by itself; the game cannot open Space Setup over Link (no
+                // XR_FB_scene_capture), so it says so instead of fitting a room the player is not in (no silent fallback,
+                // [arfail]). Outside its walls by more than 1 m only: a doorway or a slightly drifted Space Setup still
+                // plays. PS2X_AR_ANY_ROOM=1 takes the room wherever the player is.
+                static const bool s_anyRoom = [](){ const char *v = std::getenv("PS2X_AR_ANY_ROOM"); return v && v[0] == '1'; }();
+                if (!g.viewsValid) return;   // (no head pose this frame: decided on the next one)
+                const XrVector3f &h = g.views[0].pose.position; float hr[3];
+                for (int k = 0; k < 3; ++k) hr[k] = stageToRoom[0][k] * h.x + stageToRoom[1][k] * h.y + stageToRoom[2][k] * h.z + stageToRoom[3][k];
+                float dist = 1e9f;
+                const bool inside = insideRoom(tris, hr[0], hr[1], hr[2], dist);
+                std::fprintf(stderr, "[arwhere] the one Space Setup room: the player is %s it (%.2f m from its nearest wall)\n", inside ? "in" : "NOT in", dist);
+                if (!inside && dist > 1.0f && !s_anyRoom)
+                    fail("You are not in the room your headset has set up (it still holds the place where you played before). "
+                         "In the headset: Settings > Physical space > Space setup -- set up the room you are in now (walls, desk / "
+                         "table). Then press Start again (or choose Mode: Screen to play without the room).");
+            }
             if (tris.empty() && g.layoutTries < 8)
             {   // not one plane located (23.10.: 0 of 10 after a headset restart, the next run all 10): ask again
                 ++g.layoutTries; g.planes.clear(); g.planeUuids.clear(); g.layoutStage = 0;
@@ -978,6 +999,17 @@ namespace arxr
                         g.running = check(xrBeginSession(g.session, &bi), "xrBeginSession");
                     }
                     else if (e.state == XR_SESSION_STATE_STOPPING) { xrEndSession(g.session); g.running = false; }
+                    else if (e.state == XR_SESSION_STATE_EXITING && [](){ const char *v = std::getenv("PS2X_AR_QUIT_ON_EXIT"); return !(v && v[0] == '0'); }())
+                    {   // [arquit] EXITING = the player quit in the headset (Quest menu > Quit). The OpenXR spec: the app
+                        // "should end its XR experience and not automatically restart it". It used to be taken for a lost
+                        // session and recreated 2 s later, so the game could not be left from the headset (log 23.11.: six
+                        // times in one session). LOSS_PENDING (Link really dropped) still recreates, below.
+                        // PS2X_AR_QUIT_ON_EXIT=0 brings the old behaviour back. Closed like the rescan's exit: session first
+                        // (one left open hung in the kernel), then code 0 -- start-ar.ps1 says "the game has ended".
+                        std::fprintf(stderr, "[arquit] the headset asked the game to quit (session EXITING) -- leaving\n"); std::fflush(stderr);
+                        closeForExit();
+                        ps2xHardExit(0);
+                    }
                     else if (e.state == XR_SESSION_STATE_EXITING || e.state == XR_SESSION_STATE_LOSS_PENDING) g.running = false;
                 }
                 else if (ev.type == XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB)
@@ -1239,8 +1271,20 @@ namespace arxr
                         // a long press (3 s) of the menu button ALONE (left controller): not with a grip held -- grips +
                         // menu is the room <-> screen toggle -- and not the right stick click, which fired it by accident
                         // in fights (release audit 31.10.). start-ar.ps1 then stops and says how to update Space Setup.
+                        // [arquit] menu + both triggers for 3 s: quit the game from the headset (code 0: start-ar.ps1 then
+                        // says the game has ended). The triggers keep this apart from the rescan below.
+                        static auto s_quitSince = std::chrono::steady_clock::time_point{};
+                        const bool quitHeld = btn[4] && selectNow[0] && selectNow[1] && !grip[0] && !grip[1];
+                        if (!quitHeld) s_quitSince = {};
+                        else if (s_quitSince == std::chrono::steady_clock::time_point{}) s_quitSince = std::chrono::steady_clock::now();
+                        else if (std::chrono::steady_clock::now() - s_quitSince > std::chrono::seconds(3))
+                        {
+                            std::fprintf(stderr, "[arquit] QUIT asked (menu + both triggers held): leaving\n"); std::fflush(stderr);
+                            closeForExit();   // (the session first, as for the rescan)
+                            ps2xHardExit(0);
+                        }
                         static auto s_since = std::chrono::steady_clock::time_point{};
-                        const bool held = btn[4] && !grip[0] && !grip[1];
+                        const bool held = btn[4] && !grip[0] && !grip[1] && !selectNow[0] && !selectNow[1];
                         if (!held) s_since = {};
                         else if (s_since == std::chrono::steady_clock::time_point{}) s_since = std::chrono::steady_clock::now();
                         else if (std::chrono::steady_clock::now() - s_since > std::chrono::seconds(3))
@@ -1251,7 +1295,7 @@ namespace arxr
                             closeForExit();   // (not shutdown(): its GPU wait inside this frame never returned)
                             // the flag only now: start-ar.ps1 kills the game 8 s after it appears (review 31.10.)
                             if (const char *xd = ps2xExeDirC()) { std::string f = std::string(xd) + "/ar-rescan.flag"; if (FILE *fp = std::fopen(f.c_str(), "w")) std::fclose(fp); }
-                            std::_Exit(43);
+                            ps2xHardExit(43);
                         }
                     }
                     {   // [arstick] in a fight the left stick is relative to the PLAYER'S head, not to the game's camera
@@ -1630,7 +1674,7 @@ namespace arxr
         }();
         if (!launcherAlive) MessageBoxA(nullptr, m, "AETHER AR", 0x30u /*MB_ICONWARNING*/ | 0x40000u /*MB_TOPMOST*/ | 0x10000u /*MB_SETFOREGROUND*/);
 #endif
-        std::_Exit(44);
+        ps2xHardExit(44);
     }
     // the room is needed: room mode at the start (not the screen mode) and no detailed scan named
     bool needRoom()
@@ -1860,7 +1904,7 @@ namespace arxr
             {
                 std::fprintf(stderr, "[arxr] RESTART: the runtime hangs in xrDestroySession -- the game restarts itself\n"); std::fflush(stderr);
                 if (const char *xd = ps2xExeDirC()) { std::string f = std::string(xd) + "/ar-restart.flag"; if (FILE *fp = std::fopen(f.c_str(), "w")) std::fclose(fp); }
-                std::_Exit(42);
+                ps2xHardExit(42);
             }
         }
         std::fprintf(stderr, "[arxr]   recreate: session destroyed, making a new one\n"); std::fflush(stderr);
@@ -1889,7 +1933,7 @@ namespace arxr
             std::fprintf(stderr, "[arxr] new session FAILED -- the game restarts itself\n"); std::fflush(stderr);
             if (const char *xd = ps2xExeDirC()) { std::string f = std::string(xd) + "/ar-restart.flag"; if (FILE *fp = std::fopen(f.c_str(), "w")) std::fclose(fp); }
             if (g.inst) { const XrInstance inst = g.inst; within(6, [inst]() { xrDestroyInstance(inst); }); }   // (with the time limit, like the session above)
-            std::_Exit(42);
+            ps2xHardExit(42);
         }
     }
 
@@ -2338,4 +2382,8 @@ namespace arxr
 
 #if defined(PS2X_HAVE_ARXR)
 extern "C" void ps2xArXrShutdown() { arxr::shutdown(); }   // main.cpp, before std::_Exit
+// [arexit] the headset session closed WITHOUT the GPU wait, for an exit from inside the game's own frame (game_overrides'
+// [afstoc] restart). A process that leaves with the session open hangs in the kernel and keeps Link (23.11.: the
+// [afstoc] restart left one with 1 thread and 1.4 GB that no Start could get past).
+extern "C" void ps2xArXrCloseForExit() { arxr::closeForExit(); }
 #endif

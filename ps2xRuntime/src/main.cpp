@@ -554,6 +554,21 @@ extern "C" const char *ps2xExeDirC()
     static const std::string s_dir = getExecutableDirectory().string();
     return s_dir.c_str();
 }
+// [arexit] the process ends here, every time, without the libraries' own clean-up. std::_Exit runs ExitProcess, and
+// ExitProcess stops every other thread and then calls each DLL's detach on the one left: the stuck games of 23.11.
+// (PIDs 3504, 45720) were exactly that -- 1 thread waiting, ~1400 handles still open, Meta's LibOVRRTImpl64_1 /
+// RuntimeIPCServiceClient_64 and the NVIDIA driver still loaded, after "headset session closed" had been logged. They
+// never left, kept Link's client slot, and Link later focused them (the Meta logo with the spinner in the headset).
+// TerminateProcess on itself skips the detach calls; the headset session is closed by the callers before this, and the
+// log is flushed here. So the headset's Quit, the quit button combo, Stop and every self-restart really end the process.
+extern "C" [[noreturn]] void ps2xHardExit(int code)
+{
+    std::fflush(nullptr);
+#if defined(_WIN32)
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
+    std::_Exit(code);
+}
 #if defined(PS2X_HAVE_ARXR)
 extern "C" void ps2xArXrShutdown();   // [arxr] ar_xr.cpp
 #endif
@@ -564,6 +579,33 @@ int main(int argc, char *argv[])
     g_ps2xBootT0 = std::chrono::steady_clock::now();
     auto t_boot = g_ps2xBootT0;
 #if defined(_WIN32)
+    {   // [aronce] one game at a time. A second copy (the headset's Link library tile pressed while the AETHER AR window's
+        // game already ran) took the headset from the first; when the first closed, Link gave focus to its own dashboard
+        // and the copy left running was black for good (logs 23.11., two copies 13 s apart). The second copy now leaves
+        // at once, before it opens the log (it truncated the first one's bt3.log) or the headset. The handle is held
+        // for the life of the process; a finished process (even one Windows still lists) holds none.
+        // PS2X_ALLOW_SECOND=1 lets a second copy run (developer use).
+        const char *allow = std::getenv("PS2X_ALLOW_SECOND");
+        if (!(allow && allow[0] == '1'))
+        {
+            // Owned, not only opened: the copy before can be one still closing (a self-restart, exit 42 -- start-ar.ps1
+            // starts the next one at once), so this one waits up to 20 s for it to let go (23.11.: it left at once and
+            // the launcher took that for "the game has ended"). A copy that is still there after that is a second game,
+            // or one stuck in its exit: code 45, which start-ar.ps1 explains.
+            static HANDLE s_once = CreateMutexW(nullptr, FALSE, L"Local\\AetherAR-game");
+            const DWORD w = s_once ? WaitForSingleObject(s_once, 20000) : WAIT_FAILED;
+            if (s_once && w != WAIT_OBJECT_0 && w != WAIT_ABANDONED)
+            {
+                const std::string note = std::string(ps2xExeDirC()) + "/logs/duplicate-start.txt";
+                if (FILE *fp = std::fopen(note.c_str(), "a"))
+                {
+                    std::fprintf(fp, "a second copy of the game was started (pid %lu) while one was running -- it waited 20 s and left\n", GetCurrentProcessId());
+                    std::fclose(fp);
+                }
+                std::_Exit(45);
+            }
+        }
+    }
     ps2xWinTimerBegin();   // [wintimer] 1 ms tick: timed waits stop rounding to 15.6 ms
     ps2xWinCrashHandlerInstall();
     ps2xWinHostInfo();
@@ -837,7 +879,8 @@ int main(int argc, char *argv[])
 #endif
         std::cout.flush();
         std::cerr.flush();
-        std::_Exit(0);
+        std::fprintf(stderr, "[exit] code 0: the game ended normally (window closed / Stop)\n");
+        ps2xHardExit(0);   // [arexit] (not std::_Exit: its DLL clean-up hung the process for good)
     }
     catch (const std::exception &e)
     {
@@ -850,5 +893,8 @@ int main(int argc, char *argv[])
 
     std::cout.flush();
     std::cerr.flush();
-    std::_Exit(1);
+#if defined(PS2X_HAVE_ARXR)
+    ps2xArXrShutdown();   // [arexit] the headset session closed on this path too
+#endif
+    ps2xHardExit(1);
 }
