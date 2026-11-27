@@ -22,7 +22,7 @@ if (-not (Test-Path -LiteralPath $shortcutsPs1)) { throw "ar\shortcuts.ps1 is mi
 . $shortcutsPs1
 function Say($m) { Write-Host "[install] $m" -ForegroundColor Cyan }
 function Step($id) { if ($env:AETHER_SETUP_STEPS -eq '1') { Write-Host "[step] $id" } }   # (only for the package's Setup window: tools, build, finish)
-function Ask($q) { if ($Yes) { return $true }; return (Read-Host "$q [y/N]") -match '^(y|j)' }
+function Ask($q) { throw "Additional installation needs separate approval: $q" }
 # winget (and python, below) write notes and warnings to stderr. Under the package installer's transcript Windows
 # PowerShell 5.1 turns every stderr line into an error, and with 'Stop' the build's first warning ended the install
 # after the game was already built ("lavapipe not found", fresh install 31.10.). Their exit codes decide instead.
@@ -207,12 +207,12 @@ Say "compiler: $ready"
 # 3. Build: dependencies (asks before each install), recompilation from the ISO, the runner
 # -y --non-interactive always: setup.py's own welcome ('this is not the end-user installer -- press Enter') stopped a
 # double-click install half-way (release audit 31.10.); the player agreed to the installs in this installer already
-$argv = @("$root\games\bt3\setup.py", $Iso, '--install-deps', '--no-package', '--no-desktop-copy', '-y', '--non-interactive')
+$argv = @("$root\games\bt3\setup.py", $Iso, '--no-deps', '--no-package', '--no-desktop-copy', '--non-interactive')
 Step 'build'
 Say "building -- the first run takes a while (30-60 minutes on a typical PC)"
 # On drives that record no file owner (exFAT / FAT external drives) git refuses the libraries CMake fetches
 # ("dubious ownership"). Trusted for this build process only -- nothing is written to the user's git config.
-$env:GIT_CONFIG_COUNT = '1'; $env:GIT_CONFIG_KEY_0 = 'safe.directory'; $env:GIT_CONFIG_VALUE_0 = '*'
+
 $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # (its warnings are no error: see Run-Winget)
 & $python @argv
 $code = $LASTEXITCODE; $ErrorActionPreference = $eap
