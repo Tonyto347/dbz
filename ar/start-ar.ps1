@@ -110,6 +110,38 @@ function Wait-Headset([int]$tries) {
     }
     # (no word from adb for long: the game starts anyway and waits for the headset itself, with its own message)
 }
+# [arscan] the room scanned anew before the game (Room mode, adb, the option on): the headset app ar\roomscan asks the
+# Quest for Space Setup with its automatic mesh scan -- what SM64-Quest-3 does at its start; the PC game cannot ask over
+# Link (no XR_FB_scene_capture there). Done when the Quest's own guardian says "room capture ended": Space Setup closes
+# the app 2 s after it opens (23.11.), so the app itself is no sign. The game then reads the fresh room over Link.
+$scanFirst = [bool](Opt 'scanBeforePlay' $true)
+$scanApk = Join-Path $ar 'roomscan\aether-roomscan.apk'
+function Run-RoomScan {
+    $pkg = 'com.aether.roomscan'
+    if (-not ((Adb @('shell', "pm list packages $pkg")) -match "package:$pkg")) {
+        if (-not (Test-Path -LiteralPath $scanApk)) { Write-Host "[start-ar] room scan: $scanApk is missing -- skipped"; return }
+        Status 'Room scan: putting the AETHER Room Scan app on the headset ...'
+        $r = Adb @('install', '-r', $scanApk) 120000
+        if (-not ("$r" -match 'Success')) { Write-Host "[start-ar] room scan: install failed ($r) -- skipped"; return }
+    }
+    $null = Adb @('shell', "pm grant $pkg com.oculus.permission.USE_SCENE")   # (a runtime permission: given here, no prompt in the headset)
+    $null = Adb @('logcat', '-c')
+    $null = Adb @('shell', "am start -n $pkg/android.app.NativeActivity")
+    Status 'Room scan: put the headset on -- Space Setup opens by itself. Scan the room you are in and finish it. (Link stops while it runs: turn it on again afterwards.)'
+    $t0 = Get-Date; $started = $false
+    while (((Get-Date) - $t0).TotalMinutes -lt 15) {
+        Start-Sleep 2
+        # (by the text, not the tag: the guardian's tags are its own; the Quest's log is busy and rolls over in minutes,
+        # so it is read every 2 s from the clear above)
+        $log = "$(Adb @('logcat', '-d', '-e', 'Broadcast Signal roomCapture|AetherRoomScan|RESULT ') 5000)"
+        if ($log -match 'Broadcast Signal roomCaptureStarted') { if (-not $started) { Write-Host '[start-ar] room scan: Space Setup is open' }; $started = $true }
+        if ($started -and $log -match 'Broadcast Signal roomCaptureEnded') { Write-Host '[start-ar] room scan: done'; return }
+        if (-not $started -and $log -match 'RESULT failed ([^\r\n]*)') { Write-Host "[start-ar] room scan: the app says: $($Matches[1]) -- going on with the room the headset has"; return }
+        if ($null -eq (Adb @('get-state'))) { Write-Host '[start-ar] room scan: adb lost the headset -- going on'; return }
+    }
+    Write-Host '[start-ar] room scan: no end within 15 minutes -- going on'
+}
+if ($haveAdb -and $scanFirst -and -not $Screen -and -not $useScan) { Run-RoomScan }
 Wait-Headset 180
 
 $vars = [ordered]@{
@@ -166,7 +198,7 @@ try {
         try { $p = Start-Process -FilePath $exe -WorkingDirectory $exeDir -PassThru -ArgumentList "`"$elf`"" -ErrorAction Stop } catch { $why = $_.Exception.Message }
         if (-not $p) { Tell "Windows did not start the game ($exe): $why -- is it blocked by your antivirus? Allow it, then press Start." 'Warning'; exit 1 }
         $null = $p.Handle   # (kept now: without it Windows PowerShell reports no exit code once the process is gone)
-        $lastGame = ''; $playing = $false; $t0 = Get-Date
+        $lastGame = ''; $playing = $false; $t0 = Get-Date; $closeWarning = $false
         while (-not $p.HasExited) {
             Start-Sleep 1
             # what the game says while it waits (for the headset): passed on to the window
@@ -184,7 +216,17 @@ try {
             if (-not $playing -and -not (Test-Path $errFile) -and ($lastGame -notlike 'Waiting*') -and ((Test-Path $ready) -or ((Get-Date) - $t0).TotalSeconds -gt 40)) { $playing = $true; Status 'Playing -- have fun. Press Stop in the AETHER AR window when you are done.' }
             if ((Test-Path $flag) -or (Test-Path $rescan)) {
                 for ($i = 0; $i -lt 8 -and -not $p.HasExited; $i++) { Start-Sleep 1 }
-                if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }
+                # (the game writes these flags only after its headset session is closed, so ending it now is safe -- a
+                # kill with the session still open is what left unkillable processes, 15.11.)
+                if (-not $p.HasExited) {
+                    Write-Host '[start-ar] the game did not leave 8 s after its flag -- ending it'
+                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                    for ($i = 0; $i -lt 5 -and -not $p.HasExited; $i++) { Start-Sleep 1 }
+                    if (-not $p.HasExited -and -not $closeWarning) {
+                        Status 'The game did not close even when forced. Restart the Meta Horizon Link app on this PC (or Windows) before the next Start.'
+                        $closeWarning = $true
+                    }
+                }
             }
         }
         $p.Refresh(); $code = $p.ExitCode
@@ -205,6 +247,12 @@ try {
             $why = ''; try { $why = ([IO.File]::ReadAllText($flag)).Trim() } catch { }
             if (-not $why) { $why = 'The headset session was lost -- starting the game again.' }
             Status "$why ($run)"; Start-Sleep 3; continue
+        }
+        if ($code -eq 45) {
+            # [aronce] the game found an earlier copy still holding it, and waited 20 s in vain: one stuck in its exit (it
+            # left with the headset session open) or a second game (the Link library's tile). Not "the game has ended".
+            Tell 'An earlier copy of the game is still running or stuck while closing, so this one could not start. Restart the Meta Horizon Link app on this PC (or restart Windows), then press Start again.' 'Warning'
+            exit 0
         }
         if ($code -eq 0) { Status 'The game has ended. Press Start to play again.'; exit 0 }
         Tell "The game stopped unexpectedly (code $code). Press Start to play again. If it happens again, press Report a problem in the AETHER AR window and email the ZIP it saves on your desktop to contact@aether-xr.com." 'Warning'

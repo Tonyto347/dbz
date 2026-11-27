@@ -59,9 +59,6 @@ if (-not $env:DBAR_SNAPSHOT) {
 # every start (ar\shortcuts.ps1, shared with the install; with -Repair it never adds a desktop shortcut). In a scope
 # of its own, and never in the way of the window.
 $scHelper = Join-Path $ar 'shortcuts.ps1'
-if (-not $env:DBAR_SNAPSHOT -and (Test-Path -LiteralPath $scHelper)) {
-    try { & { param($p, $a) . $p; Set-AetherShortcuts -ArDir $a -Repair } $scHelper $ar *> $null } catch { }
-}
 # the Link passthrough edge fix's functions (ar\shortcuts.ps1: Enable-/Disable-AetherLinkEdgeFix, Get-AetherLinkEdge,
 # Restart-AetherLinkServer) in this window's own scope; without them its line says so (Update-EdgeLine)
 $script:edgeHelpers = $false
@@ -277,7 +274,7 @@ function Run-Install([bool]$repair) {
     # (release audit 31.10.)
     $q = { param($s) $s -replace "(['\u2018\u2019\u201A\u201B])", '$1$1' }   # (.NET regex escapes: this file stays ASCII)
     $cmd = "& '$(& $q "$ar\install.ps1")' -Iso '$(& $q $iso.Text)' -Yes *> '$(& $q $installLog)'; exit `$LASTEXITCODE"
-    $script:installProc = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "`"$cmd`"")
+    $script:installProc = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-Command', "`"$cmd`"")
     $null = $script:installProc.Handle   # (kept now: else an install that ends before the next status tick has no exit code)
     $script:installFailed = $false; $script:repairing = $repair; $log.Text = ''
     Update-Install; Update-Status; Update-Layout
@@ -335,8 +332,8 @@ $help = Button 'Help' 166 34 100 34 $false $pBottom
 $helpTip = New-Object System.Windows.Forms.ToolTip
 $helpTip.SetToolTip($help, 'Open the illustrated Quest-to-PS2 controller guide.')
 $report = Button 'Report a problem' 276 34 170 34 $false $pBottom
-$pOpts = Row 276
-$optBox = New-Object System.Windows.Forms.Panel; $optBox.Location = New-Object System.Drawing.Point(24, 0); $optBox.Size = New-Object System.Drawing.Size(662, 266); $optBox.BackColor = $panel; $pOpts.Controls.Add($optBox)
+$pOpts = Row 320
+$optBox = New-Object System.Windows.Forms.Panel; $optBox.Location = New-Object System.Drawing.Point(24, 0); $optBox.Size = New-Object System.Drawing.Size(662, 310); $optBox.BackColor = $panel; $pOpts.Controls.Add($optBox)
 $quick = Check 'Quick start: skip the logos and the opening movie, straight to New Game / Continue (off: the intro plays)' 12 8 640 $optBox 42
 $boundText = 'Turn the Quest boundary off while playing'
 $bound = Check $boundText 12 52 640 $optBox 42
@@ -346,8 +343,10 @@ $readyTip.SetToolTip($edgeFix, $edgeTipText)
 # smooth Link over the cable, on by default (off: what was there before it is put back -- Apply-EdgeFix)
 $rateFix = Check 'Smooth Link over the cable: a steady 100 Mbit/s, so the picture and the buttons do not lag (a Meta Horizon Link setting; off for Air Link on weak Wi-Fi)' 12 140 640 $optBox 42
 $readyTip.SetToolTip($rateFix, $rateTipText)
-$wifi = Button 'Headset status over Wi-Fi (optional)' 12 188 300 32 $false $optBox
-Label 'Needs developer mode (see Help): the headset details and the boundary option without the cable. Air Link itself needs nothing here -- turn it on in the headset (Quick Settings > Link > Air Link).' 12 224 640 36 9 $false $silver $optBox | Out-Null
+# [arscan] the room scanned anew before every game (ar\roomscan: the headset app opens Space Setup, like SM64-Quest-3)
+$scanFirst = Check 'Scan the room before each game: Space Setup opens in the headset when you press Start (needs the USB cable and developer mode; Room mode only)' 12 184 640 $optBox 42
+$wifi = Button 'Headset status over Wi-Fi (optional)' 12 232 300 32 $false $optBox
+Label 'Needs developer mode (see Help): the headset details and the boundary option without the cable. Air Link itself needs nothing here -- turn it on in the headset (Quick Settings > Link > Air Link).' 12 268 640 36 9 $false $silver $optBox | Out-Null
 $script:optsOpen = $false
 $optBtn.Add_Click({
     $script:optsOpen = -not $script:optsOpen; $optBtn.Text = $(if ($script:optsOpen) { 'Options  ^' } else { 'Options  v' })
@@ -360,10 +359,11 @@ $src.SelectedIndex = $(if ($devMode -and (Opt $c 'roomSource' 'quest') -eq 'scan
 $bound.Checked = [bool](Opt $c 'boundaryOff' $true); $quick.Checked = [bool](Opt $c 'quickStart' $true)
 $edgeFix.Checked = [bool](Opt $c 'linkEdgeFix' $true)
 $rateFix.Checked = [bool](Opt $c 'linkRateFix' $true)
+$scanFirst.Checked = [bool](Opt $c 'scanBeforePlay' $true)
 $script:pendingRestart = $false
 function Save-Settings {
     Set-Cfg @{ mode = @('room', 'screen')[$mode.SelectedIndex]
-               roomSource = @('quest', 'scan')[$src.SelectedIndex]; boundaryOff = $bound.Checked; quickStart = $quick.Checked; linkEdgeFix = $edgeFix.Checked; linkRateFix = $rateFix.Checked }
+               roomSource = @('quest', 'scan')[$src.SelectedIndex]; boundaryOff = $bound.Checked; quickStart = $quick.Checked; linkEdgeFix = $edgeFix.Checked; linkRateFix = $rateFix.Checked; scanBeforePlay = $scanFirst.Checked }
     $src.Enabled = $mode.SelectedIndex -eq 0
     $roomLine.Text = $(if ($mode.SelectedIndex -eq 0) { "Uses your Quest's Space Setup room." } else { 'No room needed: the whole game on a big floating screen.' })
 }
@@ -375,7 +375,7 @@ function Setting-Changed {
     if (Is-Active) { $script:pendingRestart = $true; Update-Status }
 }
 foreach ($ctl in @($mode, $src)) { $ctl.Add_SelectedIndexChanged({ Setting-Changed }) }
-foreach ($ctl in @($bound, $quick)) { $ctl.Add_CheckedChanged({ Setting-Changed }) }
+foreach ($ctl in @($bound, $quick, $scanFirst)) { $ctl.Add_CheckedChanged({ Setting-Changed }) }
 
 # ---- the Link passthrough edge fix (ar\shortcuts.ps1 has the why). Testers saw a black, slightly offset shadow behind
 # the fighters and the aiming ray: Link's own way of sending the transparency. The fix is a Link setting for this
@@ -477,13 +477,26 @@ $script:stopping = $false
 function Stop-Game {
     $script:stopping = $true; $script:pendingRestart = $false; Update-Status
     try {
-        foreach ($p in (Start-Procs)) { try { Stop-Process -Id $p.ProcessId -Force } catch {} }   # (the waiting start script too)
         foreach ($p in @(Game-Procs)) { try { $p.CloseMainWindow() | Out-Null } catch {} }
         # up to 12 s for the game to close, with the window alive (a plain Start-Sleep 4 froze it: "Not responding"). It
         # closes the headset session first (at most 3 s GPU wait + 6 s session); killed before that, with the session
         # still open, the game process could not be ended any more and kept ~1 GB and Link's session (15.11.)
         for ($i = 0; $i -lt 24 -and @(Game-Procs).Count; $i++) { Start-Sleep -Milliseconds 500; [System.Windows.Forms.Application]::DoEvents() }
-        foreach ($p in @(Game-Procs)) { try { Stop-Process -Id $p.Id -Force } catch {} }
+        if (@(Game-Procs).Count) {
+            # 12 s is more than the game's own shutdown needs (3 s GPU wait + 6 s session close), so its headset session is
+            # closed or given up by now: ended here. (Never killed earlier: with the session open that left an unkillable
+            # process, 15.11.)
+            foreach ($p in @(Game-Procs)) { try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch {} }
+            for ($i = 0; $i -lt 10 -and @(Game-Procs).Count; $i++) { Start-Sleep -Milliseconds 500; [System.Windows.Forms.Application]::DoEvents() }
+            if (@(Game-Procs).Count) {
+                Say-Box 'The game did not close, even when forced. Restart the Meta Horizon Link app on this PC (or Windows) before the next Start.' 'Warning' | Out-Null
+                return
+            }
+        }
+        foreach ($p in (Start-Procs)) {
+            try { Stop-Process -Id $p.ProcessId -ErrorAction Stop }
+            catch { Say-Box "The start script could not be stopped: $($_.Exception.Message)" 'Warning' | Out-Null; return }
+        }
         # the boundary back on: the start script killed above never runs its own reset. On every headset adb sees -- with
         # USB and Wi-Fi at once a plain "adb shell" fails with "more than one device" (release audit 31.10.)
         foreach ($serial in @(Adb-Devices -Force)) { Adb @('-s', $serial, 'shell', 'setprop debug.oculus.guardian_pause 0') 3000 -Force | Out-Null }
@@ -526,14 +539,14 @@ function Start-Game {
     try { [IO.File]::WriteAllText($statusFile, 'Starting...') } catch { }
     # minimized outside, hidden inside: no console or Windows Terminal window in the taskbar while the game runs (its
     # messages come as boxes, its status in this window -- review 01.11.)
-    Start-Process powershell -WindowStyle Minimized -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$ar\start-ar.ps1`"")
+    Start-Process powershell -WindowStyle Minimized -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$ar\start-ar.ps1`"")
     Update-Status
 }
 $start.Add_Click({
     if (Is-Active) { Say-Box 'The game is already starting or running (see the line under the buttons). Use Restart to apply new settings, Stop to end it.' 'Information' | Out-Null; return }
     Start-Game
 })
-$restart.Add_Click({ Stop-Game; Start-Game })
+$restart.Add_Click({ Stop-Game; if (-not (Is-Active)) { Start-Game } })
 $stop.Add_Click({ Stop-Game })
 
 $wifi.Add_Click({
@@ -556,7 +569,7 @@ $wifi.Add_Click({
 $help.Add_Click({
     $p = Join-Path $ar 'controls-page.ps1'
     if (Test-Path -LiteralPath $p) {
-        Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$p`"")
+        Start-Process powershell.exe -ArgumentList @('-NoProfile', '-File', "`"$p`"")
     } else {
         $p = Join-Path $ar 'PLAY.txt'; if (-not (Test-Path -LiteralPath $p)) { $p = Join-Path $ar 'README.md' }
         Start-Process notepad.exe -ArgumentList "`"$p`""

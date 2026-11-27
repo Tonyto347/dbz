@@ -184,8 +184,8 @@ card (it is kept in `games\bt3\savedata` in the install folder). After that, **C
 In the headset: the menus show on a floating game screen (left stick + **A**, **B** = back; the trigger does not
 select). The fight starts on your desk or table by itself -- look around your room for it. The trigger only **moves**
 the fight: point a controller at the floor or a table (cyan ring = OK, red = not here) and pull it. The fight's HUD
-(health, ki, timer, portraits) floats as its own panel above it. To end, take the headset off and press **Stop** in
-the AETHER AR window.
+(health, ki, timer, portraits) floats as its own panel above it. To end, choose **Quit** in the Quest menu, or hold **Menu + both triggers** for 3 seconds (or press **Stop** in
+the AETHER AR window).
 
 | Quest controller | PS2 input | What it does |
 | --- | --- | --- |
@@ -199,7 +199,8 @@ the AETHER AR window.
 | Left / right grip | L2 / R2 | Normal BT3 inputs |
 | Left grip + right stick + Y / B | L2 + direction + Triangle / Circle | Blast commands without reaching over: while the left grip is held, the right stick also gives the direction (Ultimate: left grip + right stick down + Y) |
 | Left / right stick click | L3 / R3 | Normal BT3 inputs; click both together to choose the fight's spot again |
-| Menu button (left) | START | Pause; hold 3 seconds without grips to update Space Setup |
+| Menu button (left) | START | Pause; hold 3 seconds without grips or triggers to update Space Setup |
+| Menu + both triggers (hold 3 s) | -- | Quit the game from the headset (Quest menu > Quit works too) |
 | Both grips + Menu | L2 + R2 + START | Switch between Room and Screen mode |
 | Select | Not mapped | Quest controllers have no separate Select button |
 

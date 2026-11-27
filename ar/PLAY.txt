@@ -41,7 +41,7 @@ EVERY TIME
 4. The fight starts on your desk or table by itself -- look around the room for it.
    To move it: point a controller at a spot (cyan ring = OK, red = not here) and pull
    the trigger. In a fight, press both sticks in first.
-5. To end: take the headset off and press Stop in the AETHER AR window.
+5. To end: Quest menu > Quit, or hold Menu + both triggers for 3 s (or press Stop in the AETHER AR window).
 
 Keep your disc image (.iso) where it is: AETHER AR reads it every time you play.
 If you moved it, press "Change disc..." in the AETHER AR window and pick it again.
@@ -89,7 +89,8 @@ CONTROLS
                                      + Tri / Circle  right stick also gives the direction
                                                     (Ultimate: left grip + right stick down + Y)
   Left / right stick click           L3 / R3         Normal BT3 inputs; click both to choose the spot again
-  Menu button (left controller)      START           Pause; hold 3 s without grips to update Space Setup
+  Menu button (left controller)      START           Pause; hold 3 s alone to update Space Setup;
+                                                     with both triggers held: quit
   Both grips + Menu                  L2 + R2 + START Switch between Room and Screen mode
   Select                             Not mapped     Quest controllers have no separate Select button
 
