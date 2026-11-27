@@ -236,6 +236,63 @@ def range_registrar(struct_name: str, csv_path: Path, comment: str) -> str:
 MID_FUNCTION_ENTRIES = (0x341358, 0x34c0b0, 0x39aaa0, 0x36fbc0, 0x3ab950)
 
 
+def cross_function_reentries(modules: dict) -> dict:
+    """Every address a generated function leaves to with `ctx->pc = X; return;` that lies INSIDE another function
+    (not at its start) of any of the three modules and has no resume case there. The dispatcher enters such a
+    function at its START instead: a loop whose body runs on into a gap block and branches back into its truncated
+    predecessor restarts with its counters reset and never ends -- Sim Dragon hung that way at 0x36c5d0 (f_36c560 ->
+    gap f_36c610 -> back to 0x36c5d0, 26.10.) --, and a main function that branches forward into its gap block's
+    middle runs the block from its first instruction. Found by this scan, not by hand: 18 targets in the USA disc.
+    modules: stem -> lines. Returns stem -> sorted addresses (the module that holds each target)."""
+    import bisect
+    ranges = []   # (start, end, stem)
+    for stem in modules:
+        with open(HERE / f"{stem}.csv") as f:
+            for row in csv.DictReader(f):
+                ranges.append((int(row["start"], 16), int(row["end"], 16), stem))
+    ranges.sort()
+    starts = [r[0] for r in ranges]
+
+    def owner(a):
+        k = bisect.bisect_right(starts, a) - 1
+        return ranges[k] if k >= 0 and ranges[k][0] <= a < ranges[k][1] else None
+
+    cases = {}   # function start -> resume addresses in its switch
+    for tl in modules.values():
+        cur = None
+        for l in tl:
+            m = re.match(r"^void f_[0-9a-f]+_0x([0-9a-f]+)\(", l)
+            if m:
+                cur = int(m.group(1), 16); cases.setdefault(cur, set()); continue
+            c = re.search(r"case 0x([0-9a-f]+)u: goto", l)
+            if c and cur is not None:
+                cases[cur].add(int(c.group(1), 16))
+    found = {stem: set() for stem in modules}
+    for tl in modules.values():
+        cur = None
+        for k, l in enumerate(tl):
+            m = re.match(r"^void f_[0-9a-f]+_0x([0-9a-f]+)\(", l)
+            if m:
+                cur = int(m.group(1), 16); continue
+            m2 = re.match(r"^\s*ctx->pc = 0x([0-9A-Fa-f]+)u;\s*$", l)
+            if not m2 or k + 1 >= len(tl) or tl[k + 1].strip() != "return;":
+                continue
+            t = int(m2.group(1), 16)
+            o = owner(t)
+            if not o or t == o[0] or (cur is not None and o[0] <= cur < o[1]):
+                continue
+            if t not in cases.get(o[0], set()):
+                found[o[2]].add(t)
+    return {stem: sorted(v) for stem, v in found.items()}
+
+
+def add_resume_cases(lines: list, addrs) -> list:
+    """Label + resume case for addresses inside the gap / missing blocks (their whole slot range is registered to
+    the block already, so no table entry is needed)."""
+    _, _ = register_mid_function_entries(lines, None, addrs)
+    return lines
+
+
 def register_mid_function_entries(lines: list, reg: str, addrs) -> tuple:
     """Give each address a label, a resume-switch case, and an overlay table entry."""
     base = 0x334C00  # overlay table base: index = (addr - base) / 4
@@ -256,6 +313,12 @@ def register_mid_function_entries(lines: list, reg: str, addrs) -> tuple:
             if m:
                 fn = m.group(1)
                 sw = next((k for k in range(n, n + 8) if "switch (ctx->pc)" in lines[k]), None)
+                if sw is None:
+                    # a function the recompiler saw no internal entry in has no resume switch: give it one,
+                    # in the generator's own layout, right after the entry-log block
+                    e = next((k for k in range(n, n + 6) if lines[k].startswith("#endif")), n)
+                    lines[e + 1:e + 1] = ["\n", "    switch (ctx->pc) {\n", "        default: break;\n", "    }\n"]
+                    sw = e + 2
                 break
         if fn is None or sw is None:
             raise SystemExit(f"gen_overlay: no containing function/switch for {lo}")
@@ -264,7 +327,7 @@ def register_mid_function_entries(lines: list, reg: str, addrs) -> tuple:
             end = next((k for k in range(sw, sw + 400) if "default: break;" in lines[k]), sw + 1)
             lines.insert(end, case)
         idx = (addr - base) // 4
-        if f"[{idx}]" not in reg:
+        if reg is not None and f"[{idx}]" not in reg:
             anchor = re.search(rf"g_ps2OverlayFunctionTable\[\d+\] = {fn};[^\n]*\n", reg)
             if not anchor:
                 raise SystemExit(f"gen_overlay: no anchor registration for {fn} ({lo})")
@@ -368,7 +431,14 @@ def main() -> None:
         if not path.is_file() or path.read_text() != text:
             path.write_text(text)
 
-    lines, reg = register_mid_function_entries(lines, reg, MID_FUNCTION_ENTRIES)
+    gaps_lines = gaps_cpp.splitlines(keepends=True)
+    missing_lines = missing_cpp.splitlines(keepends=True)
+    auto = cross_function_reentries({"dbzp_funcs": lines, "dbzp_gaps": gaps_lines, "dbzp_missing": missing_lines})
+    print("cross-function re-entries found: " + ", ".join(f"{k} {len(v)}" for k, v in auto.items()))
+    main_auto = [a for a in auto["dbzp_funcs"] if a not in MID_FUNCTION_ENTRIES]
+    lines, reg = register_mid_function_entries(lines, reg, tuple(MID_FUNCTION_ENTRIES) + tuple(main_auto))
+    gaps_cpp = "".join(add_resume_cases(gaps_lines, auto["dbzp_gaps"]))
+    missing_cpp = "".join(add_resume_cases(missing_lines, auto["dbzp_missing"]))
 
     dst = args.runtime / "src" / "runner_overlay"
     dst.mkdir(parents=True, exist_ok=True)

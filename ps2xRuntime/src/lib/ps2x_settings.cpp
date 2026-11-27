@@ -140,6 +140,9 @@ namespace
         s.master = static_cast<float>(doc.getD("audio.master_volume", s.master));
         s.music = static_cast<float>(doc.getD("audio.music_volume", s.music));
         s.sfx = static_cast<float>(doc.getD("audio.sfx_volume", s.sfx));
+        // PS2X_MASTER_VOLUME=<v> (tests): the master volume for this run only -- desktop tests stay silent while the
+        // audio still plays to the default device (sending it to an unread device instead throttled the game, 26.10.)
+        if (const char *mv = std::getenv("PS2X_MASTER_VOLUME"); mv && mv[0]) s.master = static_cast<float>(std::atof(mv));
 
         applyRenderer(s, ps2x_settings::nameToRenderer(
                             doc.getS("video.renderer", ps2x_settings::rendererName(s.renderer)),

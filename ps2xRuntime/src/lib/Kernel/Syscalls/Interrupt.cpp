@@ -1,6 +1,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <chrono>
+#include <algorithm>
 #include <atomic>
 #include "Common.h"
 #include "Interrupt.h"
@@ -15,6 +16,10 @@ extern "C" int ps2xSchedTraceOn();               // ps2_runtime.cpp: PS2X_SCHEDT
 static uint64_t g_cdPumpLastFrame = ~0ull;      // [cdgate] the CD pump's per-frame gate (snapshotted with the vsync state)
 static int g_cdPumpsThisFrame = 0;
 static uint32_t g_cdPumpTicksSincePump = 0;
+// [turbo] vblanks per real vblank period: 1 = real time. game_overrides.cpp raises it through the boot (logos, intro,
+// title) and drops it back at the main menu, so the player never sits through the intro (21.10.).
+std::atomic<int> g_ps2xVblankTurbo{1};
+
 namespace ps2_syscalls
 {
     namespace interrupt_state
@@ -541,10 +546,11 @@ namespace ps2_syscalls
 
             const auto now = clock::now();
             int ticksToProcess = 0;
+            const int turbo = std::max(1, g_ps2xVblankTurbo.load(std::memory_order_relaxed));   // [turbo]
             while (now >= nextTick && ticksToProcess < kMaxCatchupTicks)
             {
                 ++ticksToProcess;
-                nextTick += kVblankPeriod;
+                nextTick += kVblankPeriod / turbo;
             }
             if (ticksToProcess == 0)
             {

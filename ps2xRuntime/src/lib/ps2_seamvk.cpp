@@ -13,6 +13,18 @@
 #include "runtime/ps2x_memstat.h"   // [loglevel] ps2xLogLevel
 #include "runtime/ps2_gs_pgs.h"   // [targetdump] the backend's view of a target
 #include "runtime/ps2_wshud.h"   // [wshud]
+#include "ar_xr.h"   // [arxr] the AR headset output
+size_t arRoomOccluder(const float **xyz);   // [arocc] ar_room_collision.cpp
+uint32_t arRoomScanMesh(std::vector<float> &out, uint32_t have, float *unitsPerM);   // [arscan] ar_room_collision.cpp
+extern std::atomic<uint32_t> g_bt3StateLive;   // [armode] ps2_runtime.cpp: the game's screen state
+uint32_t arRoomFighterCount();                  // [armode] ar_room_collision.cpp: live fighter controllers
+bool arScreenMode();                            // [arscreen] ar_xr.cpp: the whole game on the floating screen
+bool arRoomFightLive();                         // [arover] ar_room_collision.cpp: a fight runs (not decided yet)
+bool arcamScreenAxes(float fwd[3], float right[3]);   // [arstick] defined below (ar_xr.cpp asks)
+uint32_t arRoomGeneration();                 // [arplace] bumped when the spawn point moves the room
+bool arRoomPortalMode();                     // [arportal] ar_room_collision.cpp
+bool arRoomPortalGeom(float out[13]);
+size_t arRoomFarCanvas(std::vector<float> &out, uint32_t &gen);
 #include "seamvk/seamgs_internal.h"
 
 #include "device.hpp"
@@ -69,6 +81,33 @@ namespace seamvk
         const uint32_t kPresentFrag[] = {
 #include "seamvk/present.frag.inc"
         };
+        const uint32_t kOcclVert[] = {   // [arocc] the room as depth-only occluder
+#include "seamvk/occl.vert.inc"
+        };
+        const uint32_t kOcclFrag[] = {
+#include "seamvk/occl.frag.inc"
+        };
+        const uint32_t kMarkerVert[] = {   // [arplace] spawn-point ray + ring
+#include "seamvk/marker.vert.inc"
+        };
+        const uint32_t kScanVert[] = {   // [arscan] the scan wave over the room's mesh at the start of a fight
+#include "seamvk/arscan.vert.inc"
+        };
+        const uint32_t kScanFrag[] = {
+#include "seamvk/arscan.frag.inc"
+        };
+        const uint32_t kMarkerFrag[] = {
+#include "seamvk/marker.frag.inc"
+        };
+        const uint32_t kArEyeFrag[] = {   // [arxr] scene target -> eye swapchain image, coverage alpha
+#include "seamvk/areye.frag.inc"
+        };
+        const uint32_t kPortalVert[] = {   // [arportal] the cut: the world behind it, its glitching edge
+#include "seamvk/arportal.vert.inc"
+        };
+        const uint32_t kPortalFrag[] = {
+#include "seamvk/arportal.frag.inc"
+        };
         const uint32_t kRtVert[] = {
 #include "seamvk/rtdecode.vert.inc"
         };
@@ -122,7 +161,10 @@ namespace seamvk
         struct Gpu
         {
             Vulkan::Device *dev = nullptr;   // [earlyframe] for the readback consumer thread
-            Vulkan::Program *progSeam = nullptr, *progGs = nullptr, *progSeamSt = nullptr, *progGsSt = nullptr, *progPresent = nullptr, *progRt = nullptr, *progAlias = nullptr, *progOutlineH = nullptr, *progOutline = nullptr, *progDepthMask = nullptr, *progZtop = nullptr, *progVram = nullptr, *progClutPass = nullptr, *progGlowDown = nullptr, *progGlowComp = nullptr;
+            Vulkan::Program *progSeam = nullptr, *progGs = nullptr, *progSeamSt = nullptr, *progGsSt = nullptr, *progPresent = nullptr, *progRt = nullptr, *progAlias = nullptr, *progOutlineH = nullptr, *progOutline = nullptr, *progDepthMask = nullptr, *progZtop = nullptr, *progVram = nullptr, *progClutPass = nullptr, *progGlowDown = nullptr, *progGlowComp = nullptr, *progArEye = nullptr, *progOccl = nullptr, *progMarker = nullptr, *progPortal = nullptr, *progScan = nullptr;
+            Vulkan::BufferHandle occlBuf; uint32_t occlCount = 0;   // [arocc] the room soup on the GPU
+            Target occDepth[2]; Target *sceneDepth = nullptr;        // [arcover] per eye: the occluder-only depth; the scene pass's depth
+            Vulkan::BufferHandle farBuf; uint32_t farCount = 0; Target farDepth[2];   // [arportal] the world half of the real room: per eye its depth
             Vulkan::BufferHandle vram;          // [gpudecode] the GPU copy of GS VRAM (4 MB), pages uploaded in stream order
             Vulkan::BufferHandle cring[3]; uint8_t *cmap[3] = {}; VkDeviceSize coff = 0; uint32_t cslot = 0;   // [batch] host-visible constants ring (one per frame in flight)
             Vulkan::ImageHandle out;            // the composed frame
@@ -216,9 +258,429 @@ namespace seamvk
                 && a.minu == b.minu && a.maxu == b.maxu && a.minv == b.minv && a.maxv == b.maxv && a.texW == b.texW && a.texH == b.texH
                 && a.scax0 == b.scax0 && a.scax1 == b.scax1 && a.scay0 == b.scay0 && a.scay1 == b.scay1 && a.ofx == b.ofx && a.ofy == b.ofy && a.fogcol == b.fogcol && a.texFromDrawn == b.texFromDrawn;
         }
+        // [arcam] The seam program's GPU constants: the game's Consts plus the AR camera. The game camera's screen matrix
+        // is inverted once per frame (screen -> world); a draw with arP.x = 1 is drawn through arVP instead of the game
+        // camera (characters straight from their skinned world position, stage/effects through arInv). Draws into other
+        // targets (shadow silhouette, post chain) and orthographic draws keep arP.x = 0 and the game's own projection.
+        struct GpuConsts
+        {
+            Consts c;
+            float arInv[4][4], arVP[4][4];
+            float arP[4];   // x: on, y: target px per display px (x), z: (y), w: unused
+        };
+        static_assert(sizeof(GpuConsts) == 40 * 16, "GpuConsts must match the shader's std430 block");
+        namespace arcam
+        {
+            struct State { bool on = false, valid = false; float inv[4][4] = {}, vp[4][4] = {}; float target[3] = {}; uint64_t frames = 0; };
+            State g;
+            int g_eye = -1;               // [arxr] the headset eye being drawn (-1: the desktop / orbit camera)
+            float g_region[2] = { 512.0f, 448.0f };   // [arxr] the scene scissor of the AR draws (GS pixels)
+            float g_fight[3] = {};                     // the fighters' centre this frame (game space)
+            uint32_t g_sceneFbp = ~0u;    // [arxr] the scene buffer this frame's figures went into
+            uint32_t s_clearedMask = 0;   // bit 0: fbp 0, bit 1: fbp 0xe00 -- scene buffers cleared this frame (figures only)
+            // column-major 4x4 (m[col][row]), as the Consts matrices: out = M * v
+            bool invert(const float m[4][4], float out[4][4])
+            {
+                float a[16], inv[16];
+                for (int c = 0; c < 4; ++c) for (int r = 0; r < 4; ++r) a[c * 4 + r] = m[c][r];
+                inv[0] = a[5]*a[10]*a[15] - a[5]*a[11]*a[14] - a[9]*a[6]*a[15] + a[9]*a[7]*a[14] + a[13]*a[6]*a[11] - a[13]*a[7]*a[10];
+                inv[4] = -a[4]*a[10]*a[15] + a[4]*a[11]*a[14] + a[8]*a[6]*a[15] - a[8]*a[7]*a[14] - a[12]*a[6]*a[11] + a[12]*a[7]*a[10];
+                inv[8] = a[4]*a[9]*a[15] - a[4]*a[11]*a[13] - a[8]*a[5]*a[15] + a[8]*a[7]*a[13] + a[12]*a[5]*a[11] - a[12]*a[7]*a[9];
+                inv[12] = -a[4]*a[9]*a[14] + a[4]*a[10]*a[13] + a[8]*a[5]*a[14] - a[8]*a[6]*a[13] - a[12]*a[5]*a[10] + a[12]*a[6]*a[9];
+                inv[1] = -a[1]*a[10]*a[15] + a[1]*a[11]*a[14] + a[9]*a[2]*a[15] - a[9]*a[3]*a[14] - a[13]*a[2]*a[11] + a[13]*a[3]*a[10];
+                inv[5] = a[0]*a[10]*a[15] - a[0]*a[11]*a[14] - a[8]*a[2]*a[15] + a[8]*a[3]*a[14] + a[12]*a[2]*a[11] - a[12]*a[3]*a[10];
+                inv[9] = -a[0]*a[9]*a[15] + a[0]*a[11]*a[13] + a[8]*a[1]*a[15] - a[8]*a[3]*a[13] - a[12]*a[1]*a[11] + a[12]*a[3]*a[9];
+                inv[13] = a[0]*a[9]*a[14] - a[0]*a[10]*a[13] - a[8]*a[1]*a[14] + a[8]*a[2]*a[13] + a[12]*a[1]*a[10] - a[12]*a[2]*a[9];
+                inv[2] = a[1]*a[6]*a[15] - a[1]*a[7]*a[14] - a[5]*a[2]*a[15] + a[5]*a[3]*a[14] + a[13]*a[2]*a[7] - a[13]*a[3]*a[6];
+                inv[6] = -a[0]*a[6]*a[15] + a[0]*a[7]*a[14] + a[4]*a[2]*a[15] - a[4]*a[3]*a[14] - a[12]*a[2]*a[7] + a[12]*a[3]*a[6];
+                inv[10] = a[0]*a[5]*a[15] - a[0]*a[7]*a[13] - a[4]*a[1]*a[15] + a[4]*a[3]*a[13] + a[12]*a[1]*a[7] - a[12]*a[3]*a[5];
+                inv[14] = -a[0]*a[5]*a[14] + a[0]*a[6]*a[13] + a[4]*a[1]*a[14] - a[4]*a[2]*a[13] - a[12]*a[1]*a[6] + a[12]*a[2]*a[5];
+                inv[3] = -a[1]*a[6]*a[11] + a[1]*a[7]*a[10] + a[5]*a[2]*a[11] - a[5]*a[3]*a[10] - a[9]*a[2]*a[7] + a[9]*a[3]*a[6];
+                inv[7] = a[0]*a[6]*a[11] - a[0]*a[7]*a[10] - a[4]*a[2]*a[11] + a[4]*a[3]*a[10] + a[8]*a[2]*a[7] - a[8]*a[3]*a[6];
+                inv[11] = -a[0]*a[5]*a[11] + a[0]*a[7]*a[9] + a[4]*a[1]*a[11] - a[4]*a[3]*a[9] - a[8]*a[1]*a[7] + a[8]*a[3]*a[5];
+                inv[15] = a[0]*a[5]*a[10] - a[0]*a[6]*a[9] - a[4]*a[1]*a[10] + a[4]*a[2]*a[9] + a[8]*a[1]*a[6] - a[8]*a[2]*a[5];
+                const double det = double(a[0]) * inv[0] + double(a[1]) * inv[4] + double(a[2]) * inv[8] + double(a[3]) * inv[12];
+                if (!(std::fabs(det) > 1e-30)) return false;
+                for (int c = 0; c < 4; ++c) for (int r = 0; r < 4; ++r) out[c][r] = float(inv[c * 4 + r] / det);
+                return true;
+            }
+            void mul(const float a[4][4], const float b[4][4], float out[4][4])   // out = a * b
+            {
+                float t[4][4];
+                for (int c = 0; c < 4; ++c) for (int r = 0; r < 4; ++r) { float s = 0; for (int k = 0; k < 4; ++k) s += a[k][r] * b[c][k]; t[c][r] = s; }
+                std::memcpy(out, t, sizeof(t));
+            }
+            void xform(const float m[4][4], const float v[4], float out[4]) { for (int r = 0; r < 4; ++r) out[r] = m[0][r] * v[0] + m[1][r] * v[1] + m[2][r] * v[2] + m[3][r] * v[3]; }
+            bool scene(uint32_t fbp) { return fbp == 0u || fbp == 0xe00u; }   // the two scene buffers (blocks)
+            // [armode] a fight: two fighter controllers AND a fight that runs ([arover], ar_room_collision.cpp: the game's
+            // result word, in every mode -- a list of fight states missed the World Tournament, whose fights share state
+            // 0x23 with its own menus, 26.10.)
+            bool fightState()
+            {
+                // [arscreen] screen mode: never the room; [arover] after the KO (result, menu, the next loading) the game's
+                // own screen again -- it stayed in the room and the player had no way to continue
+                return !arScreenMode() && arRoomFighterCount() >= 2u && arRoomFightLive();
+            }
+            // [arhud] the fight's HUD (health, ki, timer, portraits) is drawn into its own target and shown as a floating
+            // panel; the game's full-frame composites (fades, flashes) are dropped
+            constexpr uint32_t kHudFbp = 0x3f80u;
+            static bool s_hudCleared = false, s_hudDrawn = false;
+            static float g_hudRegion[2] = { 512.0f, 448.0f };
+            bool hudDrawnThisFrame() { return s_hudDrawn; }
+            // [arstick] the game camera's forward and screen-right in game space (horizontal), from the frame camera:
+            // the display centre unprojected at two depths, and a point to its right. The forward's sign is the
+            // caller's to settle (it does not know which GS depth is near).
+            static float g_camSc[4] = { 0, 639, 0, 447 }, g_camOf[2] = { 0, 0 };
+            bool screenAxes(float fwd[3], float right[3])
+            {
+                if (!g.valid) return false;
+                const float cx = (g_camSc[0] + g_camSc[1]) * 0.5f + g_camOf[0], cy = (g_camSc[2] + g_camSc[3]) * 0.5f + g_camOf[1];
+                auto unproj = [&](float x, float y, float z, float out[3]) {
+                    const float s[4] = { x, y, z, 1.0f }; float h[4]; xform(g.inv, s, h);
+                    if (!(std::fabs(h[3]) > 1e-12f)) return false;
+                    out[0] = h[0] / h[3]; out[1] = h[1] / h[3]; out[2] = h[2] / h[3]; return true; };
+                float a[3], b[3], r[3];
+                if (!unproj(cx, cy, 0.9f * 16777216.0f, a) || !unproj(cx, cy, 0.2f * 16777216.0f, b) || !unproj(cx + 60.0f, cy, 0.9f * 16777216.0f, r)) return false;
+                fwd[0] = b[0] - a[0]; fwd[1] = 0.0f; fwd[2] = b[2] - a[2];
+                right[0] = r[0] - a[0]; right[1] = 0.0f; right[2] = r[2] - a[2];
+                const float lf = std::sqrt(fwd[0] * fwd[0] + fwd[2] * fwd[2]), lr = std::sqrt(right[0] * right[0] + right[2] * right[2]);
+                if (!(lf > 1e-6f) || !(lr > 1e-6f)) return false;
+                fwd[0] /= lf; fwd[2] /= lf; right[0] /= lr; right[2] /= lr;
+                return true;
+            }
+            bool takeHudClear(uint32_t fbp) { if (fbp != kHudFbp || s_hudCleared) return false; s_hudCleared = true; return true; }
+            // [arportal] the cut this frame: game-space geometry, which side the eye is on, the opening's clock and the
+            // window it has reached (metres along the cut / up from the floor), and the arena's clip planes (clip
+            // distance = dot(plane.xyz, x) + plane.w >= 0 is drawn): the cut itself, and while it opens the four planes
+            // from this eye through the window's edges -- only what is seen THROUGH the opening is drawn.
+            // [arportal] the cut this frame (game space), which side the eye is on, and the takeover's clock: the world
+            // takes the whole half beyond the cut at once (wall to wall, floor to ceiling), revealed by a glitch front that
+            // spreads from the picked point over the real surfaces of that half at PS2X_AR_PORTAL_SPEED m/s (default 1.0),
+            // like the Obelisk / Ra room infection. The arena is drawn only beyond the cut (planes[0]).
+            struct PortalFrame
+            {
+                bool on = false, farSide = false, complete = false;
+                float p[3] = {}, n[3] = {}, t[3] = {}, upm = 7.0f;   // upm: game units per metre
+                float time = 0.0f, radius = 0.0f;                      // seconds since the fighters appeared; the front's radius (m)
+                float eye[3] = {};                                     // this eye in game space
+                float planes[6][4] = {};
+            };
+            PortalFrame g_portal;
+            float g_gameCam[3] = {}; bool g_gameCamOk = false;   // the game camera's position this frame
+            float g_portalDepthM = 5.0f;   // how deep the world's half of the real room reaches beyond the cut (m), from the far canvas
+            void portalFrame()
+            {
+                PortalFrame &P = g_portal;
+                P.on = false;
+                for (auto &pl : P.planes) { pl[0] = pl[1] = pl[2] = 0.0f; pl[3] = 1.0f; }
+                float geo[13];
+                if (!g.valid || !arRoomPortalMode() || !arRoomPortalGeom(geo)) return;
+                { float m[4][4]; if (arRoomGameToRoom(m) && std::fabs(m[1][1]) > 1e-9f) P.upm = 1.0f / std::fabs(m[1][1]); }
+                for (int k = 0; k < 3; ++k) { P.p[k] = geo[k]; P.n[k] = geo[3 + k]; P.t[k] = geo[6 + k]; }
+                // the clock: from the first fight frame with this cut (the fighters appearing in the room)
+                static float s_gen = -1.0f; static std::chrono::steady_clock::time_point s_t0;
+                const auto now = std::chrono::steady_clock::now();
+                if (geo[12] != s_gen) { s_gen = geo[12]; s_t0 = now; std::fprintf(stderr, "[arportal] the world takes the room's half (cut #%.0f)\n", geo[12]); }
+                static const float s_slow = [](){ const char *v = std::getenv("PS2X_AR_PORTAL_SLOW"); const float f = v && v[0] ? float(std::atof(v)) : 1.0f; return f > 0.01f ? f : 1.0f; }();
+                static const float s_speed = [](){ const char *v = std::getenv("PS2X_AR_PORTAL_SPEED"); const float f = v && v[0] ? float(std::atof(v)) : 1.0f; return f > 0.05f ? f : 1.0f; }();
+                P.time = std::chrono::duration<float>(now - s_t0).count() / s_slow;   // PS2X_AR_PORTAL_SLOW=<f>: f times slower (to look at it)
+                // the front sweeps from the far wall TOWARDS the player: it stands radius metres in front of
+                // the deepest point of the world's half; done once it has passed the cut
+                P.radius = g_portalDepthM - P.time * s_speed;
+                P.complete = P.radius < -1.5f;
+                // the eye in game space: the AR camera's centre (inverse(vp) * (0, 0, 1, 0))
+                float inv[4][4];
+                if (invert(g.vp, inv)) { const float c[4] = { 0, 0, 1, 0 }; float h[4]; xform(inv, c, h); if (std::fabs(h[3]) > 1e-12f) for (int k = 0; k < 3; ++k) P.eye[k] = h[k] / h[3]; }
+                const float pd = P.n[0] * P.p[0] + P.n[1] * P.p[1] + P.n[2] * P.p[2];
+                P.farSide = P.n[0] * P.eye[0] + P.n[1] * P.eye[1] + P.n[2] * P.eye[2] - pd > 0.0f;
+                P.planes[0][0] = P.n[0]; P.planes[0][1] = P.n[1]; P.planes[0][2] = P.n[2]; P.planes[0][3] = -pd;
+                if (g_gameCamOk)
+                {   // (seam.vert) planes[4] = the game camera, planes[5] = this eye, w = how far the backdrop hangs (game units)
+                    for (int k = 0; k < 3; ++k) { P.planes[4][k] = g_gameCam[k]; P.planes[5][k] = P.eye[k]; }
+                    P.planes[4][3] = 0.0f; P.planes[5][3] = 2500.0f * P.upm;
+                }
+                P.on = true;
+            }
+            bool perspective(const float m[4][4]) { return m[0][3] != 0.0f || m[1][3] != 0.0f || m[2][3] != 0.0f; }
+            // PS2X_AR_ORBIT=<deg/s>: desktop proof of the AR camera -- the fight seen from a camera orbiting the fighters
+            // (PS2X_AR_ELEV elevation in degrees, PS2X_AR_DIST distance as a multiple of the game camera's distance).
+            void setupFrame(const seamgs::FrameList &f)
+            {
+                static const float s_orbit = [](){ const char *v = std::getenv("PS2X_AR_ORBIT"); return v && v[0] ? float(std::atof(v)) : 0.0f; }();
+                static const float s_elev = [](){ const char *v = std::getenv("PS2X_AR_ELEV"); return v && v[0] ? float(std::atof(v)) : 30.0f; }();
+                static const float s_dist = [](){ const char *v = std::getenv("PS2X_AR_DIST"); return v && v[0] ? float(std::atof(v)) : 1.6f; }();
+                static const float s_up = [](){ const char *v = std::getenv("PS2X_AR_UP"); return v && v[0] ? float(std::atof(v)) : -1.0f; }();   // world up along +y (1) or -y (-1)
+                // [armode] in the headset the figures stand in the room only during a FIGHT (game state 0x2d, and the
+                // post-fight 0x38); menus, character select and loading stay on the floating game screen (21.10.:
+                // the versus menu's 3D figures counted as a fight and the menu was invisible)
+                g.on = s_orbit != 0.0f || (g_eye >= 0 && fightState()); g.valid = false; s_clearedMask = 0; s_hudCleared = false; s_hudDrawn = false; g_portal.on = false;
+                if (!g.on) return;
+                // the frame camera: the first two-pass character chunk drawn into a scene buffer through a perspective E
+                const seamgs::Draw *cam = nullptr;
+                float sum[3] = {}; int n = 0;
+                for (const seamgs::Draw &d : f.draws)
+                {
+                    if (d.kind != 1 || d.prog != 2 || !scene(d.st.fbp) || !perspective(d.c.E)) continue;
+                    if (!cam) cam = &d;
+                    sum[0] += d.c.A[3][0]; sum[1] += d.c.A[3][1]; sum[2] += d.c.A[3][2]; ++n;   // bone translations: where the fighters are
+                }
+                if (!cam || !invert(cam->c.E, g.inv)) return;
+                {   // [arportal] the game camera's position (the world point its clip matrix sends to (0, 0, z, 0)): the sky
+                    // and the far backdrop are drawn around it
+                    float Fi[4][4]; g_gameCamOk = false;
+                    if (invert(cam->c.F, Fi)) { const float e4[4] = { 0, 0, 1, 0 }; float h[4]; xform(Fi, e4, h); if (std::fabs(h[3]) > 1e-12f) { for (int k = 0; k < 3; ++k) g_gameCam[k] = h[k] / h[3]; g_gameCamOk = true; } }
+                }
+                g_camSc[0] = cam->st.scax0; g_camSc[1] = cam->st.scax1; g_camSc[2] = cam->st.scay0; g_camSc[3] = cam->st.scay1;   // [arstick]
+                g_camOf[0] = cam->st.ofx / 16.0f; g_camOf[1] = cam->st.ofy / 16.0f;
+                g_fight[0] = sum[0] / n; g_fight[1] = sum[1] / n; g_fight[2] = sum[2] / n;
+#if defined(PS2X_HAVE_ARXR)
+                if (g_eye >= 0)
+                {   // [arxr] the headset eye's camera: game space -> room -> anchor -> stage -> eye -> clip
+                    if (!arxr::eyeVP(g_eye, g.vp)) return;
+                    g.valid = true; ++g.frames;
+                    portalFrame();   // [arportal]
+                    return;
+                }
+#endif
+                float F[4][4]; std::memcpy(F, cam->c.F, sizeof(F));
+                float Finv[4][4]; if (!invert(F, Finv)) return;
+                // the game camera's position: the world point the clip matrix sends to (0, 0, z, 0)
+                float e[4] = { 0, 0, 1, 0 }, cp[4]; xform(Finv, e, cp);
+                if (std::fabs(cp[3]) < 1e-12f) return;
+                const float camPos[3] = { cp[0] / cp[3], cp[1] / cp[3], cp[2] / cp[3] };
+                const float tgtNow[3] = { sum[0] / n, sum[1] / n, sum[2] / n };
+                // smooth the orbit's centre: the fighters move every frame, the camera should glide
+                if (g.frames == 0) std::memcpy(g.target, tgtNow, sizeof(tgtNow));
+                for (int k = 0; k < 3; ++k) g.target[k] += (tgtNow[k] - g.target[k]) * 0.05f;
+                const float dx = camPos[0] - g.target[0], dy = camPos[1] - g.target[1], dz = camPos[2] - g.target[2];
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz) * s_dist;
+                float ang = float(g.frames) / 60.0f * s_orbit * 3.14159265f / 180.0f;
+                {   // [arportal] PS2X_AR_ORBIT_SIDE=room|world: the camera swings (+-30 deg) on that side of the portal's cut
+                    static const int s_side = [](){ const char *v = std::getenv("PS2X_AR_ORBIT_SIDE"); return !v || !v[0] ? 0 : v[0] == 'r' ? -1 : 1; }();
+                    float geo[13];
+                    if (s_side && arRoomPortalGeom(geo))
+                        ang = std::atan2(float(s_side) * geo[5], float(s_side) * geo[3]) + 0.52f * std::sin(ang);
+                }
+                const float el = s_elev * 3.14159265f / 180.0f;
+                // world up = (0, s_up, 0); orbit in the x/z plane
+                float eye[3] = { g.target[0] + dist * std::cos(el) * std::cos(ang), g.target[1] + s_up * dist * std::sin(el), g.target[2] + dist * std::cos(el) * std::sin(ang) };
+                float fw[3] = { g.target[0] - eye[0], g.target[1] - eye[1], g.target[2] - eye[2] };
+                float fl = std::sqrt(fw[0] * fw[0] + fw[1] * fw[1] + fw[2] * fw[2]); for (float &x : fw) x /= fl;
+                const float up[3] = { 0, s_up, 0 };
+                float rt[3] = { fw[1] * up[2] - fw[2] * up[1], fw[2] * up[0] - fw[0] * up[2], fw[0] * up[1] - fw[1] * up[0] };
+                float rl = std::sqrt(rt[0] * rt[0] + rt[1] * rt[1] + rt[2] * rt[2]); for (float &x : rt) x /= rl;
+                float uu[3] = { rt[1] * fw[2] - rt[2] * fw[1], rt[2] * fw[0] - rt[0] * fw[2], rt[0] * fw[1] - rt[1] * fw[0] };
+                // view: x = right, y = down (Vulkan NDC y points down), z = forward (distance)
+                float V[4][4] = {};
+                for (int c = 0; c < 3; ++c) { V[c][0] = rt[c]; V[c][1] = -uu[c]; V[c][2] = fw[c]; }
+                V[3][0] = -(rt[0] * eye[0] + rt[1] * eye[1] + rt[2] * eye[2]);
+                V[3][1] = (uu[0] * eye[0] + uu[1] * eye[1] + uu[2] * eye[2]);
+                V[3][2] = -(fw[0] * eye[0] + fw[1] * eye[1] + fw[2] * eye[2]);
+                V[3][3] = 1.0f;
+                // reverse-Z infinite perspective: z_clip = near, w_clip = forward distance -> depth = near / distance (GEQUAL keeps the nearest)
+                const float fovy = 50.0f * 3.14159265f / 180.0f, aspect = 16.0f / 9.0f, nearZ = dist * 0.02f;
+                const float fy = 1.0f / std::tan(fovy * 0.5f), fx = fy / aspect;
+                float P[4][4] = {};
+                P[0][0] = fx; P[1][1] = fy; P[3][2] = nearZ; P[2][3] = 1.0f;
+                mul(P, V, g.vp);
+                g.valid = true; ++g.frames;
+                portalFrame();   // [arportal] (the desktop orbit view shows the cut arena too)
+                if (g.frames == 1 || g.frames % 600 == 0)
+                    std::fprintf(stderr, "[arcam] frame %llu: camera (%g %g %g) target (%g %g %g) dist %g, %d fighter chunks\n", (unsigned long long)g.frames, camPos[0], camPos[1], camPos[2], g.target[0], g.target[1], g.target[2], dist, n);
+            }
+            // PS2X_AR_FIGURES (default 1 with the AR camera): only the fighters and their seam effects, no world. The stage
+            // program (terrain, sky) and every EE-built GS draw into a scene buffer (HUD, 2D, full-frame composites) are
+            // dropped, and each scene buffer is cleared once per frame instead (the game's own clear is one of those draws).
+            bool occlusionOn() { static const bool s = [](){ const char *v = std::getenv("PS2X_AR_OCCLUDE"); return !(v && v[0] == '0'); }(); return s; }   // [arocc]
+            bool figuresOnly()
+            {
+                static const bool s = [](){ const char *v = std::getenv("PS2X_AR_FIGURES"); return !(v && v[0] == '0'); }();
+                return g.valid && s;
+            }
+            // an EE-built GS draw into a scene buffer that depth-tests against the scene is a 3D effect (trail, beam,
+            // billboard, spark); without a depth test it is HUD / 2D / a full-frame composite
+            bool effect3d(const seamgs::Draw &d) { return d.kind == 0 && scene(d.st.fbp) && d.st.zte && d.st.ztst >= 2u; }
+            // a depth-tested GS draw far from the fighters is scenery (the sky's cloud layer, distant fog cards), not an
+            // effect: its first vertex is taken back to the world and compared with the fighters' centre
+            bool farScenery(const seamgs::Draw &d, const seamgs::FrameList &f)
+            {
+                if (d.count == 0 || size_t(d.vertOff) + sizeof(seamgs::Vtx) > f.verts.size()) return false;
+                seamgs::Vtx v; std::memcpy(&v, f.verts.data() + d.vertOff, sizeof(v));
+                const float s[4] = { v.x + float(d.st.ofx) / 16.0f, v.y + float(d.st.ofy) / 16.0f, v.z * 16777216.0f, 1.0f };
+                float h[4]; xform(g.inv, s, h);
+                if (!(std::fabs(h[3]) > 1e-12f)) return true;
+                const float dx = h[0] / h[3] - g_fight[0], dy = h[1] / h[3] - g_fight[1], dz = h[2] / h[3] - g_fight[2];
+                return dx * dx + dy * dy + dz * dz > 250.0f * 250.0f;
+            }
+            // [arhud] a HUD draw: an EE-built 2D draw into a scene buffer (what skip() drops as HUD) that is not a
+            // full-frame composite (a fade / flash quad covering the display region)
+            bool hudDraw(const seamgs::Draw &d, const seamgs::FrameList &f)
+            {
+                if (!figuresOnly() || d.kind != 0 || !scene(d.st.fbp) || effect3d(d) || d.count == 0) return false;
+                if (size_t(d.vertOff) + size_t(d.count) * sizeof(seamgs::Vtx) > f.verts.size()) return false;
+                const float rw = float(d.st.scax1 - d.st.scax0 + 1), rh = float(d.st.scay1 - d.st.scay0 + 1);
+                float mnx = 1e9f, mny = 1e9f, mxx = -1e9f, mxy = -1e9f;
+                const uint32_t n = std::min(d.count, 512u);
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    seamgs::Vtx v; std::memcpy(&v, f.verts.data() + d.vertOff + size_t(i) * sizeof(v), sizeof(v));
+                    mnx = std::min(mnx, v.x); mxx = std::max(mxx, v.x); mny = std::min(mny, v.y); mxy = std::max(mxy, v.y);
+                }
+                if (mxx - mnx >= 0.9f * rw && mxy - mny >= 0.9f * rh) return false;   // full-frame composite
+                g_hudRegion[0] = rw; g_hudRegion[1] = rh; s_hudDrawn = true;
+                return true;
+            }
+            bool skip(const seamgs::Draw &d, const seamgs::FrameList &f)
+            {
+                if (!figuresOnly() || !scene(d.st.fbp)) return false;
+                if (d.kind == 1 && d.prog == 0) return !g_portal.on;    // the stage program: terrain, sky ([arportal] behind the cut)
+                if (d.kind != 0) return false;
+                return !effect3d(d) || farScenery(d, f);   // HUD / 2D / composites, distant scenery ([arportal] its cloud cards only fit the game camera: white squares in the headset, 23.10.; all of them are blended -- the mountains are not among them, they are FUN_00115478's objects)
+            }
+            // the GS program's ArGs block (binding 5), bound for EVERY GS draw: inv, vp, p (on, display w/h), q (XYOFFSET px)
+            void fillGs(float *u, const seamgs::Draw &d, const seamgs::FrameList &f)
+            {
+                std::memset(u, 0, 64 * sizeof(float));
+                if (!g.valid || !effect3d(d)) return;
+                std::memcpy(u, g.inv, 64); std::memcpy(u + 16, g.vp, 64);
+                u[32] = 1.0f; u[33] = float(d.st.scax1 - d.st.scax0 + 1); u[34] = float(d.st.scay1 - d.st.scay0 + 1);
+                u[36] = float(d.st.ofx) / 16.0f; u[37] = float(d.st.ofy) / 16.0f;
+                if (g_portal.on && farScenery(d, f)) { u[35] = 1.0f; std::memcpy(u + 40, g_portal.planes, sizeof(g_portal.planes)); }   // [arportal] scenery behind the cut
+            }
+            bool takeClear(uint32_t fbp)
+            {
+                if (!figuresOnly() || !scene(fbp)) return false;
+                const uint32_t bit = fbp == 0u ? 1u : 2u;
+                if (s_clearedMask & bit) return false;
+                s_clearedMask |= bit; g_sceneFbp = fbp; return true;
+            }
+            void apply(GpuConsts &gc, const seamgs::Draw &d)
+            {
+                gc.arP[0] = gc.arP[1] = gc.arP[2] = gc.arP[3] = 0.0f;
+                if (!g.valid || !scene(d.st.fbp)) return;
+                const bool persp = d.prog <= 1 ? perspective(d.c.A) : perspective(d.c.E);
+                if (!persp) return;
+                std::memcpy(gc.arInv, g.inv, sizeof(g.inv));
+                std::memcpy(gc.arVP, g.vp, sizeof(g.vp));
+                gc.arP[0] = 1.0f;
+                gc.arP[1] = float(d.st.scax1 - d.st.scax0 + 1);   // the displayed region (the scene scissor) in target pixels
+                gc.arP[2] = float(d.st.scay1 - d.st.scay0 + 1);
+                gc.arP[3] = (g_portal.on && d.kind == 1 && d.prog == 0) ? 1.0f : 0.0f;   // [arportal] the arena is cut at the portal
+                if (gc.arP[3] > 0.5f && g_gameCamOk)
+                {   // [arportal] the sky and the far backdrop (mountains) are drawn with their OWN projection, not the fighters'
+                    // camera: inverse(E) * A is then no rigid placement but projective (its w row is not (0, 0, 0, 1)), and
+                    // the world points it gives are nonsense -- mountains vanished as the head turned (23.10.). For those
+                    // chunks only the direction from the game camera counts: seam.vert hangs them far around the eye.
+                    float M[4][4]; mul(g.inv, d.c.A, M);
+                    const float w3 = std::fabs(M[3][3]) > 1e-12f ? M[3][3] : 1.0f;
+                    const float proj = (std::fabs(M[0][3]) + std::fabs(M[1][3]) + std::fabs(M[2][3])) / std::fabs(w3);
+                    static uint32_t s_n = 0, s_sky = 0;
+                    if (proj > 1e-4f) { gc.arP[3] = 2.0f; ++s_sky; }
+                    {   // DIAGNOSTIC: the chunk's own placement in the world (yaw, scale, translation) -- which ones turn / move
+                        static int s_log = 0;
+                        const float yaw = std::atan2(M[2][0], M[0][0]) * 57.29578f, sc = std::sqrt(M[0][0] * M[0][0] + M[0][1] * M[0][1] + M[0][2] * M[0][2]);
+                        if ((std::fabs(yaw) > 0.5f || std::fabs(sc - 1.0f) > 0.01f || std::fabs(M[3][0]) + std::fabs(M[3][2]) > 1.0f) && s_log < 60 && (s_n % 97u) == 0u)
+                        { ++s_log; std::fprintf(stderr, "[arportal] placed chunk: yaw %.1f scale %.3f t (%.1f %.1f %.1f) gamecam (%.1f %.1f %.1f) count %u\n", yaw, sc, M[3][0], M[3][1], M[3][2], g_gameCam[0], g_gameCam[1], g_gameCam[2], d.count); }
+                    }
+                    if (++s_n % 20000u == 0u) { std::fprintf(stderr, "[arportal] stage chunks: %u of the last 20000 drawn with their own projection (sky / backdrop, hung around the eye)\n", s_sky); s_sky = 0; }
+                }
+                g_region[0] = gc.arP[1]; g_region[1] = gc.arP[2];
+            }
+        }
+        // [arportal] PS2X_AR_DESKEYE=1 on the desktop (orbit camera): the eye image the headset would get, over a grey
+        // stand-in for the passthrough
+        bool deskEyeOn() { static const bool s = [](){ const char *v = std::getenv("PS2X_AR_DESKEYE"); return v && v[0] == '1'; }(); return s; }
+        // [arscan] the scan wave: when a fight starts (or its room is built anew during one), a glitch-blue front runs out
+        // from the fight's centre over the room's mesh, lighting it as a grid, then fades (~4.5 s) -- the player sees the
+        // room the fighters collide with and whether it sits on the real one. Drawn into an eye image with
+        // that eye's vp; `tick` = the once-per-frame call that advances the state. PS2X_AR_SCANWAVE=0: off.
+        void drawScanWave(Vulkan::CommandBuffer &cmd, const float vp[4][4], bool tick)
+        {
+            static const bool s_on = [](){ const char *v = std::getenv("PS2X_AR_SCANWAVE"); return !(v && v[0] == '0'); }();
+            static const float s_repeat = [](){ const char *v = std::getenv("PS2X_AR_SCANWAVE_REPEAT"); return v && v[0] ? float(std::atof(v)) : 0.0f; }();   // (tests: again every <s> s)
+            static Vulkan::BufferHandle s_buf; static uint32_t s_gen = 0; static size_t s_nv = 0; static std::vector<float> s_tmp;
+            static bool s_fightWas = false; static auto s_start = std::chrono::steady_clock::time_point{}; static float s_upm = 59.0f;
+            if (!s_on || !g_gpu.progScan) return;
+            const bool fight = arcam::fightState();
+            if (tick)
+            {
+                const uint32_t g2 = arRoomScanMesh(s_tmp, s_gen, &s_upm);
+                bool restart = fight && !s_fightWas;
+                if (g2 != s_gen)
+                {
+                    s_gen = g2; s_nv = s_tmp.size() / 3; s_buf.reset();
+                    if (s_nv)
+                    {
+                        Vulkan::BufferCreateInfo bi = {}; bi.size = s_tmp.size() * sizeof(float); bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT; bi.domain = Vulkan::BufferDomain::Device;
+                        s_buf = cmd.get_device().create_buffer(bi, s_tmp.data());
+                        std::fprintf(stderr, "[arscan] room mesh for the scan wave: %zu triangles\n", s_nv / 3);
+                    }
+                    restart = restart || fight;
+                }
+                if (fight && s_repeat > 0.0f && s_start != std::chrono::steady_clock::time_point{} &&
+                    std::chrono::duration<float>(std::chrono::steady_clock::now() - s_start).count() > s_repeat) restart = true;
+                if (restart) { s_start = std::chrono::steady_clock::now(); std::fprintf(stderr, "[arscan] scan wave\n"); }
+                s_fightWas = fight;
+            }
+            if (!s_buf || !s_nv || !fight || s_start == std::chrono::steady_clock::time_point{}) return;
+            const float ts = std::chrono::duration<float>(std::chrono::steady_clock::now() - s_start).count();
+            if (ts >= 4.5f) return;
+            struct { float vp[4][4]; float t[4]; float c[4]; } sp = {};
+            std::memcpy(sp.vp, vp, sizeof(sp.vp));
+            sp.t[0] = ts; sp.t[1] = 2.5f; sp.t[2] = s_upm; sp.t[3] = std::clamp((4.5f - ts) / 0.6f, 0.0f, 1.0f);
+            cmd.set_program(g_gpu.progScan);
+            cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            cmd.set_vertex_binding(0, *s_buf, 0, 12);
+            cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0);
+            cmd.set_cull_mode(VK_CULL_MODE_NONE);
+            cmd.set_depth_test(false, false);
+            cmd.set_blend_enable(true);
+            cmd.set_blend_factors(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);   // premultiplied over
+            cmd.set_blend_op(VK_BLEND_OP_ADD);
+            cmd.push_constants(&sp, 0, sizeof(sp));
+            cmd.draw(uint32_t(s_nv));
+        }
+        // [arportal] the cut plane into an eye image (see arportal.frag): st / sd / oc = the scene colour, its depth and
+        // the room occluder's depth of this eye; vp = the eye's camera; ew x eh the eye image; srcU / srcV the scene
+        // region's share of the scene target
+void drawPortalPass(Vulkan::CommandBuffer &cmd, Target &st, Target &sd, Target &oc, Target &of, const float vp[4][4], float ew, float eh, float srcU, float srcV)
+        {
+            const arcam::PortalFrame &P = arcam::g_portal;
+            if (!P.on || !g_gpu.progPortal || !of.img) return;
+            struct { float vp[4][4]; float src[4]; float t[4]; float org[4]; float plane[4]; } pp = {};
+            std::memcpy(pp.vp, vp, sizeof(pp.vp));
+            pp.src[0] = 1.0f / ew; pp.src[1] = 1.0f / eh; pp.src[2] = srcU; pp.src[3] = srcV;
+            pp.t[0] = P.time; pp.t[1] = P.radius; pp.t[2] = P.farSide ? 1.0f : 0.0f; pp.t[3] = P.complete ? 1.0f : 0.0f;
+            pp.org[0] = P.p[0]; pp.org[1] = P.p[1]; pp.org[2] = P.p[2]; pp.org[3] = P.upm;
+            std::memcpy(pp.plane, P.planes[0], sizeof(pp.plane));
+            float *u = static_cast<float *>(cmd.allocate_constant_data(0, 4, 20 * sizeof(float)));
+            if (!arcam::invert(vp, reinterpret_cast<float (*)[4]>(u))) return;
+            u[16] = P.eye[0]; u[17] = P.eye[1]; u[18] = P.eye[2]; u[19] = 0.0f;
+            // the whole cut plane
+            const float q[4] = { -500.0f, 500.0f, -60.0f, 400.0f };
+            float *vb = static_cast<float *>(cmd.allocate_vertex_data(0, 6 * 20, 20));
+            const float cu[6] = { q[0], q[1], q[1], q[0], q[1], q[0] }, cv[6] = { q[2], q[2], q[3], q[2], q[3], q[3] };
+            for (int i = 0; i < 6; ++i)
+            {
+                float *o = vb + i * 5;
+                for (int k = 0; k < 3; ++k) o[k] = P.p[k] + P.t[k] * cu[i] * P.upm;
+                o[1] -= cv[i] * P.upm;   // game up = -y
+                o[3] = cu[i]; o[4] = cv[i];
+            }
+            cmd.set_program(g_gpu.progPortal);
+            cmd.set_texture(0, 0, st.img->get_view(), Vulkan::StockSampler::LinearClamp);
+            cmd.set_texture(0, 1, sd.img->get_view(), Vulkan::StockSampler::NearestClamp);
+            cmd.set_texture(0, 2, oc.img->get_view(), Vulkan::StockSampler::NearestClamp);
+            cmd.set_texture(0, 3, of.img->get_view(), Vulkan::StockSampler::NearestClamp);
+            cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0);
+            cmd.set_vertex_attrib(1, 0, VK_FORMAT_R32G32_SFLOAT, 12);
+            cmd.push_constants(&pp, 0, sizeof(pp));
+            cmd.draw(6);
+        }
         // [batch] write n Consts into this frame's ring and bind them as the seam program's storage buffer (binding 0)
         static constexpr VkDeviceSize kCringBytes = 8u << 20;
-        bool bindConsts(Vulkan::CommandBuffer &cmd, Vulkan::Device &dev, const Consts *arr, size_t n)
+        bool bindConsts(Vulkan::CommandBuffer &cmd, Vulkan::Device &dev, const GpuConsts *arr, size_t n)
         {
             const uint32_t s = g_gpu.cslot;
             if (!g_gpu.cring[s])
@@ -227,7 +689,7 @@ namespace seamvk
                 g_gpu.cring[s] = dev.create_buffer(bi);
                 g_gpu.cmap[s] = static_cast<uint8_t *>(dev.map_host_buffer(*g_gpu.cring[s], Vulkan::MEMORY_ACCESS_WRITE_BIT));
             }
-            const VkDeviceSize bytes = VkDeviceSize(sizeof(Consts)) * n;
+            const VkDeviceSize bytes = VkDeviceSize(sizeof(GpuConsts)) * n;
             VkDeviceSize off = (g_gpu.coff + 255u) & ~VkDeviceSize(255u);
             if (off + bytes > kCringBytes) { static int s_warn = 0; if (s_warn++ < 3) std::fprintf(stderr, "[seamvk] constants ring full (%zu chunks)\n", n); return false; }
             std::memcpy(g_gpu.cmap[s] + off, arr, bytes);
@@ -266,20 +728,49 @@ namespace seamvk
             {
                 Vulkan::ResourceLayout vl = {}, fl = {};
                 vl.sets[0].storage_buffer_mask = 1u << 0; vl.sets[0].meta[0].array_size = 1;   // [batch] per-chunk constants array (SSBO ring)
+                vl.sets[0].uniform_buffer_mask = 1u << 6; vl.sets[0].meta[6].array_size = 1;   // [arportal] the cut's clip planes
                 vl.input_mask = 0xFu; vl.output_mask = 0x1Fu; vl.push_constant_size = sizeof(PC);   // [spriterect] varying 4
-                fl.sets[0].sampled_image_mask = (1u << 1) | (1u << 2); fl.sets[0].meta[1].array_size = 1; fl.sets[0].meta[2].array_size = 1;
+                fl.sets[0].sampled_image_mask = 1u << 1; fl.sets[0].input_attachment_mask = 1u << 2; fl.sets[0].meta[1].array_size = 1; fl.sets[0].meta[2].array_size = 1;   // 2 = uDst, a subpassInput
                 fl.input_mask = 0x1Fu; fl.output_mask = 0x1u; fl.push_constant_size = sizeof(PC);
                 g_gpu.progSeam = dev.request_program(kSeamVert, sizeof(kSeamVert), kGsFrag, sizeof(kGsFrag), &vl, &fl);
                 Vulkan::ResourceLayout gl = {};
                 gl.input_mask = 0x1Fu; gl.output_mask = 0x1Fu; gl.push_constant_size = sizeof(PC);   // [spriterect] attribute 4 (the rect), varying 4
+                gl.sets[0].uniform_buffer_mask = 1u << 5; gl.sets[0].meta[5].array_size = 1;   // [arcam] ArGs (EE-built 3D effects through the AR camera)
                 g_gpu.progGs = dev.request_program(kGsVert, sizeof(kGsVert), kGsFragNp, sizeof(kGsFragNp), &gl, &fl);
-                g_gpu.progSeamSt = dev.request_program(kSeamVert, sizeof(kSeamVert), kGsFragSt, sizeof(kGsFragSt), &vl, &fl);   // [stencildate] variants exporting the stored alpha bit to stencil
-                g_gpu.progGsSt = dev.request_program(kGsVert, sizeof(kGsVert), kGsFragNpSt, sizeof(kGsFragNpSt), &gl, &fl);
+                if (stencilDate())
+                {   // [stencildate] variants exporting the stored alpha bit to stencil -- only made when the experiment is on: their
+                    // SPIR-V declares StencilExportEXT, which a device without VK_EXT_shader_stencil_export must not be given
+                    g_gpu.progSeamSt = dev.request_program(kSeamVert, sizeof(kSeamVert), kGsFragSt, sizeof(kGsFragSt), &vl, &fl);
+                    g_gpu.progGsSt = dev.request_program(kGsVert, sizeof(kGsVert), kGsFragNpSt, sizeof(kGsFragNpSt), &gl, &fl);
+                }
                 Vulkan::ResourceLayout pv = {}, pf = {};
                 pv.output_mask = 0x1u; pv.push_constant_size = sizeof(PresentPC);
                 pf.sets[0].sampled_image_mask = 1u << 0; pf.sets[0].meta[0].array_size = 1;
                 pf.input_mask = 0x1u; pf.output_mask = 0x1u; pf.push_constant_size = sizeof(PresentPC);
                 g_gpu.progPresent = dev.request_program(kPresentVert, sizeof(kPresentVert), kPresentFrag, sizeof(kPresentFrag), &pv, &pf);
+                {   // [arxr] the eye pass: the scene colour + its depth + the occluder-only depth
+                    Vulkan::ResourceLayout pe = pf;
+                    pe.sets[0].sampled_image_mask = 0x7u; pe.sets[0].meta[1].array_size = 1; pe.sets[0].meta[2].array_size = 1;
+                    g_gpu.progArEye = dev.request_program(kPresentVert, sizeof(kPresentVert), kArEyeFrag, sizeof(kArEyeFrag), &pv, &pe);
+                }
+                {   // [arocc] position-only vertex, 96 bytes of push constants (vp, region, view)
+                    Vulkan::ResourceLayout ov = {}, of = {};
+                    ov.input_mask = 0x1u; ov.push_constant_size = 96; of.output_mask = 0x1u; of.push_constant_size = 96;
+                    g_gpu.progOccl = dev.request_program(kOcclVert, sizeof(kOcclVert), kOcclFrag, sizeof(kOcclFrag), &ov, &of);
+                    Vulkan::ResourceLayout mv = {}, mf = {};   // [arplace] the spawn marker: vp + colour (80 bytes)
+                    mv.input_mask = 0x1u; mv.push_constant_size = 80; mf.output_mask = 0x1u; mf.push_constant_size = 80;
+                    g_gpu.progMarker = dev.request_program(kMarkerVert, sizeof(kMarkerVert), kMarkerFrag, sizeof(kMarkerFrag), &mv, &mf);
+                    Vulkan::ResourceLayout sv = {}, sf = {};   // [arscan] vp + time/speed/units/strength + centre (96 bytes)
+                    sv.input_mask = 0x1u; sv.output_mask = 0x1u; sv.push_constant_size = 96;
+                    sf.input_mask = 0x1u; sf.output_mask = 0x1u; sf.push_constant_size = 96;
+                    g_gpu.progScan = dev.request_program(kScanVert, sizeof(kScanVert), kScanFrag, sizeof(kScanFrag), &sv, &sf);
+                    Vulkan::ResourceLayout qv = {}, qf = {};   // [arportal] position + plane uv; vp, window, src, time, room (128 bytes)
+                    qv.input_mask = 0x3u; qv.output_mask = 0x1u; qv.push_constant_size = 128;
+                    qf.input_mask = 0x1u; qf.output_mask = 0x1u; qf.push_constant_size = 128;
+                    qf.sets[0].sampled_image_mask = 0xFu; for (int k = 0; k < 4; ++k) qf.sets[0].meta[k].array_size = 1;
+                    qf.sets[0].uniform_buffer_mask = 1u << 4; qf.sets[0].meta[4].array_size = 1;   // inverse camera, eye
+                    g_gpu.progPortal = dev.request_program(kPortalVert, sizeof(kPortalVert), kPortalFrag, sizeof(kPortalFrag), &qv, &qf);
+                }
                 Vulkan::ResourceLayout rv = {}, rf = {};
                 rv.output_mask = 0x0u; rf.output_mask = 0x1u; rf.push_constant_size = sizeof(RtPC); rv.push_constant_size = sizeof(RtPC);
                 rf.sets[0].sampled_image_mask = (1u << 0) | (1u << 1); rf.sets[0].meta[0].array_size = 1; rf.sets[0].meta[1].array_size = 1;
@@ -297,7 +788,7 @@ namespace seamvk
                 Vulkan::ResourceLayout av = {}, af = {};   // alias16: fullscreen triangle, target as input attachment (binding 2), texture (1), rects (0)
                 av.output_mask = 0x0u; av.push_constant_size = sizeof(AliasPC);
                 af.sets[0].uniform_buffer_mask = 1u << 0; af.sets[0].meta[0].array_size = 1;
-                af.sets[0].sampled_image_mask = (1u << 1) | (1u << 2); af.sets[0].meta[1].array_size = 1; af.sets[0].meta[2].array_size = 1;
+                af.sets[0].sampled_image_mask = 1u << 1; af.sets[0].input_attachment_mask = 1u << 2; af.sets[0].meta[1].array_size = 1; af.sets[0].meta[2].array_size = 1;   // 2 = uDst, a subpassInput
                 af.output_mask = 0x1u; af.push_constant_size = sizeof(AliasPC);
                 g_gpu.progAlias = dev.request_program(kRtVert, sizeof(kRtVert), kAliasFrag, sizeof(kAliasFrag), &av, &af);
                 Vulkan::ResourceLayout ov = {}, of = {};   // outline: fullscreen triangle, Ztop texture (1), CLUT (0)
@@ -317,18 +808,18 @@ namespace seamvk
                     Vulkan::ResourceLayout av = {}, af = {};
                     av.output_mask = 0x0u; av.push_constant_size = 16;
                     af.sets[0].uniform_buffer_mask = 1u << 0; af.sets[0].meta[0].array_size = 1;
-                    af.sets[0].sampled_image_mask = (1u << 1) | (1u << 2); af.sets[0].meta[1].array_size = 1; af.sets[0].meta[2].array_size = 1;
+                    af.sets[0].sampled_image_mask = 1u << 1; af.sets[0].input_attachment_mask = 1u << 2; af.sets[0].meta[1].array_size = 1; af.sets[0].meta[2].array_size = 1;   // 2 = uDst, a subpassInput
                     af.output_mask = 0x1u; af.push_constant_size = 16;
                     g_gpu.progClutPass = dev.request_program(kRtVert, sizeof(kRtVert), kClutPassFrag, sizeof(kClutPassFrag), &av, &af);
                 }
                 {   // [postnative] step 4b: the 0x2a00 texture (1) + the destination as input attachment (2), as gs.frag's DATE read
                     Vulkan::ResourceLayout cv = {}, cf = {};
                     cv.output_mask = 0x0u; cv.push_constant_size = 8;
-                    cf.sets[0].sampled_image_mask = (1u << 1) | (1u << 2) | (1u << 3); cf.sets[0].meta[1].array_size = 1; cf.sets[0].meta[2].array_size = 1; cf.sets[0].meta[3].array_size = 1;   // [dofgraded] 3 = the depth image
+                    cf.sets[0].sampled_image_mask = (1u << 1) | (1u << 3); cf.sets[0].input_attachment_mask = 1u << 2; cf.sets[0].meta[1].array_size = 1;   // 2 = uDst, a subpassInput cf.sets[0].meta[2].array_size = 1; cf.sets[0].meta[3].array_size = 1;   // [dofgraded] 3 = the depth image
                     cf.output_mask = 0x1u; cf.push_constant_size = 8;
                     g_gpu.progGlowComp = dev.request_program(kRtVert, sizeof(kRtVert), kGlowCompFrag, sizeof(kGlowCompFrag), &cv, &cf);
                 }
-                if (!g_gpu.progSeam || !g_gpu.progGs || !g_gpu.progSeamSt || !g_gpu.progGsSt || !g_gpu.progPresent || !g_gpu.progRt || !g_gpu.progAlias || !g_gpu.progOutline || !g_gpu.progOutlineH || !g_gpu.progDepthMask || !g_gpu.progVram || !g_gpu.vram) { g_gpu.failed = true; std::fprintf(stderr, "[seamvk] shader program creation FAILED\n"); return false; }
+                if (!g_gpu.progSeam || !g_gpu.progGs || (stencilDate() && (!g_gpu.progSeamSt || !g_gpu.progGsSt)) || !g_gpu.progPresent || !g_gpu.progRt || !g_gpu.progAlias || !g_gpu.progOutline || !g_gpu.progOutlineH || !g_gpu.progDepthMask || !g_gpu.progVram || !g_gpu.vram) { g_gpu.failed = true; std::fprintf(stderr, "[seamvk] shader program creation FAILED\n"); return false; }
                 const uint32_t whitePx = 0xFFFFFFFFu;
                 Vulkan::ImageInitialData init = { &whitePx, 0, 0 };
                 g_gpu.white = dev.create_image(Vulkan::ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM), &init);
@@ -337,6 +828,7 @@ namespace seamvk
             {
                 auto ci = Vulkan::ImageCreateInfo::render_target(w, h, VK_FORMAT_R8G8B8A8_UNORM);
                 ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                ci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;   // [armenu] sampled onto the headset's floating game screen (black without)
                 g_gpu.out = dev.create_image(ci);
                 Vulkan::BufferCreateInfo bi = {};
                 bi.size = VkDeviceSize(w) * h * 4u;
@@ -424,6 +916,16 @@ namespace seamvk
             else   // attachment -> attachment: order the passes
                 cmd.image_barrier(*t.img, gl(t, want), gl(t, want), st, ac, st, ac);
             t.layout = want;
+        }
+        void toSampledDepth(Vulkan::CommandBuffer &cmd, Target &t)   // [arcover] a depth target, read by the eye pass
+        {
+            if (t.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+            const VkPipelineStageFlags2 st = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            if (t.layout == VK_IMAGE_LAYOUT_UNDEFINED)
+                cmd.image_barrier(*t.img, gl(t, VK_IMAGE_LAYOUT_UNDEFINED), gl(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            else
+                cmd.image_barrier(*t.img, gl(t, t.layout), gl(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), st, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            t.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
         void toSampled(Vulkan::CommandBuffer &cmd, Target &t)
         {
@@ -1072,7 +1574,11 @@ namespace seamvk
             const seamgs::Draw &d = *dp;
             const seamgs::State &t = d.st;
             static const VkCompareOp ops[4] = { VK_COMPARE_OP_NEVER, VK_COMPARE_OP_ALWAYS, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_GREATER };
-            cmd.set_depth_test(true, t.zmsk == 0u);
+            // [arfx] in the room, a blended effect (an EE-built GS draw: ki blasts, beams, sparks) writes no depth: the eye
+            // image counts depth as "solid", and an effect quad writing depth over its whole square showed as a dark
+            // square around the light. Its light still counts through the brightness term -- cut out.
+            const bool fxNoDepth = d.kind == 0 && t.abe && arcam::figuresOnly();
+            cmd.set_depth_test(true, t.zmsk == 0u && !fxNoDepth);
             cmd.set_depth_compare(t.zte ? ops[t.ztst & 3u] : VK_COMPARE_OP_ALWAYS);
             VkBlendFactor sf = VK_BLEND_FACTOR_ONE, df = VK_BLEND_FACTOR_ZERO; VkBlendOp op = VK_BLEND_OP_ADD;
             static const int s_noBlend = [](){ const char *v = std::getenv("PS2X_SEAMVK_NOBLEND"); return v && v[0] ? std::atoi(v) : 0; }();
@@ -1090,6 +1596,9 @@ namespace seamvk
             if ((t.fbmsk & 0x0000FF00u) != 0x0000FF00u) mask |= VK_COLOR_COMPONENT_G_BIT;
             if ((t.fbmsk & 0x00FF0000u) != 0x00FF0000u) mask |= VK_COLOR_COMPONENT_B_BIT;
             if ((t.fbmsk & 0xFF000000u) != 0xFF000000u) mask |= VK_COLOR_COMPONENT_A_BIT;
+            // ([arcover] the stored alpha is NOT touched for the room's coverage: the game uses it itself -- its outline
+            //  passes are DATE draws on it, 220 a frame -- so the coverage comes from the depth buffer instead, see the
+            //  occluder depth copy at the scene pass and areye.frag)
             const bool alphaWritten = (mask & VK_COLOR_COMPONENT_A_BIT) != 0u;
             if (mode == 2) mask = 0;   // the DATE stencil pass writes stencil only
             cmd.set_color_write_mask(mask);
@@ -1098,7 +1607,7 @@ namespace seamvk
                 cmd.set_stencil_test(true);
                 if (mode == 1)      { cmd.set_stencil_ops(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP); cmd.set_stencil_reference(0x01u, 0x00u, t.datm ? 1u : 0u); }
                 else if (mode == 2) { cmd.set_stencil_ops(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP); cmd.set_stencil_reference(0x01u, 0xFFu, t.datm ? 1u : 0u);
-                                      if (t.zte && t.zmsk == 0u) cmd.set_depth_compare(VK_COMPARE_OP_EQUAL); cmd.set_depth_test(true, false); }   // exactly where the colour pass wrote (same geometry)
+                                      if (t.zte && t.zmsk == 0u && !fxNoDepth) cmd.set_depth_compare(VK_COMPARE_OP_EQUAL); cmd.set_depth_test(true, false); }   // exactly where the colour pass wrote (same geometry; [arfx] it wrote none)
                 else                { cmd.set_stencil_ops(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP); cmd.set_stencil_reference(0xFFu, alphaWritten ? 0xFFu : 0x00u, 0u); }
             }
             else cmd.set_stencil_test(false);
@@ -1288,6 +1797,9 @@ namespace seamvk
                                  dual ? "on" : "MISSING", clip ? "on" : "MISSING", haveStencil ? "on" : "not advertised",
                                  (dual && clip) ? "" : " -- the native renderer will misdraw (As blends, VU1 clipping)");
                 }
+#if defined(PS2X_HAVE_ARXR)
+                if (arxr::instanceFactory()) return arxr::createDevice(gpu, &ci);   // [arxr] the runtime creates it (and adds what it needs)
+#endif
                 VkDevice dev = VK_NULL_HANDLE;
                 if (vkCreateDevice(gpu, &ci, nullptr, &dev) != VK_SUCCESS) return VK_NULL_HANDLE;
                 return dev;
@@ -1313,13 +1825,34 @@ namespace seamvk
             if (!Vulkan::Context::init_loader(nullptr)) return fail("Vulkan loader init failed");
             g_own->ctx.set_num_thread_indices(1);
             g_own->ctx.set_device_factory(&g_own->factory);   // [seamfeat]
-            if (!g_own->ctx.init_instance_and_device(nullptr, 0, nullptr, 0,
-                                                     Vulkan::CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT |
-                                                     Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_HEAP_BIT |
-                                                     Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT))
+            // [descsel] Granite's descriptor model: VK_EXT_descriptor_heap where the driver has it (2026: RTX 50 only), else
+            // descriptor buffers, else classic sets. Most players are on the last two, so every layout must be right for
+            // them (1.0.15: binding 2 of the DATE / blend shaders is an input attachment, not a sampled image -- declared as
+            // one, NVIDIA's driver crashed on the null sampler). QA: PS2X_SEAMVK_DESCRIPTORS=heap|buffer|classic forces one.
+            const char *descSel = std::getenv("PS2X_SEAMVK_DESCRIPTORS");
+            Vulkan::ContextCreationFlags ccf = Vulkan::CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT;
+            if (!descSel || !descSel[0] || !std::strcmp(descSel, "heap")) ccf |= Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_HEAP_BIT | Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT;
+            else if (!std::strcmp(descSel, "buffer")) ccf |= Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT;
+            std::fprintf(stderr, "[seamvk] descriptor model request: %s\n", descSel && descSel[0] ? descSel : "heap+buffer (default)");
+            bool xr = false;
+#if defined(PS2X_HAVE_ARXR)
+            xr = arxr::preVulkan();   // [arxr] the headset: instance and device through the OpenXR runtime, on ITS GPU
+            if (xr)
+            {
+                g_own->ctx.set_instance_factory(arxr::instanceFactory());
+                // (no picture in the headset without this renderer: the game ends with the reason, never runs on blind)
+                if (!g_own->ctx.init_instance(nullptr, 0, ccf)) { fail("Vulkan instance (OpenXR) init failed"); arxr::failRenderer("Vulkan instance (OpenXR) init failed"); }
+                const VkPhysicalDevice gpu = arxr::physicalDevice(g_own->ctx.get_instance());
+                if (!gpu || !g_own->ctx.init_device(gpu, VK_NULL_HANDLE, nullptr, 0, ccf)) { fail("Vulkan device (OpenXR) init failed"); arxr::failRenderer(gpu ? "Vulkan device (OpenXR) init failed" : "the runtime named no GPU (xrGetVulkanGraphicsDevice2KHR)"); }
+            }
+#endif
+            if (!xr && !g_own->ctx.init_instance_and_device(nullptr, 0, nullptr, 0, ccf))
                 return fail("Vulkan instance/device init failed");
             g_own->dev.set_context(g_own->ctx);
             g_own->dev.init_frame_contexts(4);
+#if defined(PS2X_HAVE_ARXR)
+            if (xr && !arxr::postDevice(g_own->dev)) std::fprintf(stderr, "[arxr] no headset session -- the desktop window only\n");
+#endif
             g_own->failed = false; g_own->inited = true;
             std::fprintf(stderr, "[seamvk] own Vulkan device: %s (no paraLLEl-GS backend)\n", g_own->dev.get_gpu_properties().deviceName);
             return true;
@@ -1627,6 +2160,9 @@ namespace seamvk
                 }
             tsMark(*cmd, 0);
         }
+        // [arxr] the ordered draws as one block, so the headset can run them once per eye (the same frame list through
+        // each eye's camera into the scene buffer, copied into that eye's swapchain image in between)
+        auto drawScene = [&]() {
         const auto tL0 = std::chrono::steady_clock::now();
         // ---- the ordered draws, into their FRAME / ZBUF targets ----
         uint32_t curFbp = ~0u, curZbp = ~0u; bool inPass = false;
@@ -1638,11 +2174,16 @@ namespace seamvk
         static const bool s_batch = [](){ const char *v = std::getenv("PS2X_SEAMVK_BATCH"); return !(v && v[0] == '0'); }();   // [batch] merge seam chunks (=0: one draw per chunk)
         static const std::vector<uint32_t> s_dumpAt = [](){ std::vector<uint32_t> v; if (const char *e = std::getenv("PS2X_SEAMVK_DUMPAT")) { const char *p = e; while (*p) { v.push_back((uint32_t)std::strtoul(p, (char **)&p, 10)); while (*p == ',' || *p == ' ') ++p; } } std::sort(v.begin(), v.end()); return v; }();
         size_t drawIdx = 0;
+        arcam::setupFrame(f);
         for (size_t di0 = 0; di0 < f.draws.size(); ++di0)
         {
-            const seamgs::Draw &d = f.draws[di0];
+            // [arhud] a HUD draw goes to the HUD target instead of the scene buffer (a copy with the fbp swapped)
+            seamgs::Draw hudCopy; const seamgs::Draw *dp = &f.draws[di0];
+            if (arcam::hudDraw(*dp, f)) { hudCopy = *dp; hudCopy.st.fbp = arcam::kHudFbp; hudCopy.st.zte = 0; dp = &hudCopy; }
+            const seamgs::Draw &d = *dp;
             const seamgs::State &t = d.st;
             const size_t di = di0; drawIdx = di0 + 1;
+            if (arcam::skip(d, f)) continue;   // [arcam] figures only: no world, no HUD
             static size_t s_dumpAtNext = 0;   // the listed indices in ascending order; a dump fires at the first draw AT OR AFTER each (batched host draws skip indices)
             if (dumpNow && di == 0) s_dumpAtNext = 0;
             if (dumpNow && s_dumpAtNext < s_dumpAt.size() && (uint32_t)di >= s_dumpAt[s_dumpAtNext] && std::getenv("PS2X_SEAMVK_TEXDUMP"))
@@ -1741,12 +2282,14 @@ namespace seamvk
                 rp.num_color_attachments = 1;
                 rp.color_attachments[0] = &ct.img->get_view();
                 rp.store_attachments = 1u << 0;
-                if (!ct.cleared) { rp.clear_attachments = 1u << 0; ct.cleared = true; }
+                const bool arClear = arcam::takeClear(t.fbp);   // [arcam] figures only: the scene buffer starts empty (0 alpha) every frame
+                const bool hudClear = arcam::takeHudClear(t.fbp);   // [arhud] the HUD panel too
+                if (!ct.cleared || arClear || hudClear) { rp.clear_attachments = 1u << 0; ct.cleared = true; }
                 else rp.load_attachments = 1u << 0;
                 Target &dt = depth(dev, t.zte ? t.zbp : 0u, pfbw, t.fbp);   // an unused Z buffer still needs an attachment: pair every pass with one
                 toAttachment(*cmd, dt, true);
                 rp.depth_stencil = &dt.img->get_view();
-                rp.op_flags = Vulkan::RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT | (dt.cleared ? Vulkan::RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT : Vulkan::RENDER_PASS_OP_CLEAR_DEPTH_STENCIL_BIT);
+                rp.op_flags = Vulkan::RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT | ((dt.cleared && !arClear && !hudClear) ? Vulkan::RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT : Vulkan::RENDER_PASS_OP_CLEAR_DEPTH_STENCIL_BIT);
                 dt.cleared = true;
                 rp.clear_depth_stencil.depth = 0.0f; rp.clear_depth_stencil.stencil = 0;
                 // [date] one subpass whose colour attachment is also its input attachment: Granite emits the colour
@@ -1754,6 +2297,117 @@ namespace seamvk
                 // by-region barrier, with no pass break and no copy.
                 static Vulkan::RenderPassInfo::Subpass s_sub = [](){ Vulkan::RenderPassInfo::Subpass sp; sp.num_color_attachments = 1; sp.color_attachments[0] = 0; sp.num_input_attachments = 1; sp.input_attachments[0] = 0; sp.depth_stencil_mode = Vulkan::RenderPassInfo::DepthStencil::ReadWrite; return sp; }();
                 rp.subpasses = &s_sub; rp.num_subpasses = 1;
+                // [arocc] the real room as depth before the fighters: whatever stands behind the monitor, the PC or a
+                // wall fails the game's own GEQUAL depth test there, keeps alpha 0, and the real object shows through
+                const bool occlNow = arClear && arcam::g.valid && arcam::occlusionOn();
+                auto drawOccl = [&](uint32_t w, uint32_t h)
+                {
+                    const float *xyz = nullptr; const size_t nv = arRoomOccluder(&xyz);
+                    static uint32_t s_occlGen = 0;
+                    if (nv && (!g_gpu.occlBuf || s_occlGen != arRoomGeneration()))   // rebuilt after the spawn point moved the room
+                    {
+                        s_occlGen = arRoomGeneration();
+                        Vulkan::BufferCreateInfo bi = {}; bi.size = VkDeviceSize(nv) * 12u; bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT; bi.domain = Vulkan::BufferDomain::Device;
+                        g_gpu.occlBuf = dev.create_buffer(bi, xyz); g_gpu.occlCount = uint32_t(nv);
+                    }
+                    if (!g_gpu.occlBuf) return;
+                    VkViewport vp = {}; vp.width = float(w); vp.height = float(h); vp.maxDepth = 1.0f; cmd->set_viewport(vp);
+                    VkRect2D sr = {}; sr.extent.width = w; sr.extent.height = h; cmd->set_scissor(sr);
+                    struct { float vp[4][4]; float region[4]; float view[4]; } op = {};
+                    std::memcpy(op.vp, arcam::g.vp, sizeof(op.vp));
+                    op.region[0] = arcam::g_region[0]; op.region[1] = arcam::g_region[1];
+                    op.view[2] = float(w) / float(g_gpu.scale); op.view[3] = float(h) / float(g_gpu.scale);
+                    cmd->set_program(g_gpu.progOccl);
+                    cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+                    cmd->set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0);
+                    cmd->set_vertex_binding(0, *g_gpu.occlBuf, 0, 12);
+                    cmd->set_depth_test(true, true); cmd->set_depth_compare(VK_COMPARE_OP_GREATER_OR_EQUAL);
+                    static const bool s_dbg = [](){ const char *v = std::getenv("PS2X_AR_OCCLDEBUG"); return v && v[0] == '1'; }();
+                    cmd->set_color_write_mask(s_dbg ? 0xFu : 0u);   // PS2X_AR_OCCLDEBUG=1: the scan as a green veil (alignment check)
+                    cmd->push_constants(&op, 0, sizeof(op));
+                    cmd->draw(g_gpu.occlCount);
+                    cmd->set_opaque_state(); cmd->set_cull_mode(VK_CULL_MODE_NONE);
+                };
+                if (occlNow && (arcam::g_eye >= 0 || deskEyeOn()))
+                {   // [arcover] the same occluder alone into this eye's own depth image: the eye pass compares the scene
+                    // depth against it -- a pixel the fighters drew nearer than the room is covered (areye.frag)
+                    Target &oc = g_gpu.occDepth[arcam::g_eye >= 0 ? arcam::g_eye : 0];
+                    if (!oc.img || oc.img->get_width() != dt.img->get_width() || oc.img->get_height() != dt.img->get_height())
+                    {
+                        auto oci = Vulkan::ImageCreateInfo::render_target(dt.img->get_width(), dt.img->get_height(), VK_FORMAT_D32_SFLOAT);
+                        oci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+                        oc.img = dev.create_image(oci); oc.layout = VK_IMAGE_LAYOUT_UNDEFINED; oc.cleared = false;
+                    }
+                    toAttachment(*cmd, oc, true);
+                    Vulkan::RenderPassInfo rpo = {};
+                    rpo.depth_stencil = &oc.img->get_view();
+                    rpo.op_flags = Vulkan::RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT | Vulkan::RENDER_PASS_OP_CLEAR_DEPTH_STENCIL_BIT;
+                    rpo.clear_depth_stencil.depth = 0.0f;
+                    cmd->begin_render_pass(rpo);
+                    cmd->set_opaque_state(); cmd->set_cull_mode(VK_CULL_MODE_NONE);
+                    drawOccl(oc.img->get_width(), oc.img->get_height());
+                    cmd->end_render_pass();
+                    g_gpu.sceneDepth = &dt;
+                    if (arcam::g_portal.on)
+                    {   // [arportal] the world half of the real room alone into this eye's far depth: the surfaces the
+                        // glitch front crawls over (arportal.frag takes the real point behind each pixel from it)
+                        static std::vector<float> s_far; static uint32_t s_farGen = ~0u;
+                        const uint32_t was = s_farGen;
+                        const size_t nf = arRoomFarCanvas(s_far, s_farGen);
+                        if (nf && (s_farGen != was || !g_gpu.farBuf))
+                        {
+                            float deepest = 0.0f;   // metres beyond the cut
+                            const arcam::PortalFrame &PF = arcam::g_portal;
+                            const float pd = PF.n[0] * PF.p[0] + PF.n[1] * PF.p[1] + PF.n[2] * PF.p[2];
+                            for (size_t k = 0; k + 8 < s_far.size(); k += 9)
+                            {   // walls only (the closed floor reaches 20 m)
+                                const float *a = &s_far[k], *b = &s_far[k + 3], *c = &s_far[k + 6];
+                                const float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+                                const float nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
+                                const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                                if (!(nl > 0.0f) || std::fabs(ny) > 0.7f * nl) continue;
+                                for (int v = 0; v < 3; ++v) deepest = std::max(deepest, (PF.n[0] * s_far[k + v * 3] + PF.n[1] * s_far[k + v * 3 + 1] + PF.n[2] * s_far[k + v * 3 + 2] - pd) / PF.upm);
+                            }
+                            arcam::g_portalDepthM = std::min(std::max(deepest, 1.0f), 12.0f);
+                            std::fprintf(stderr, "[arportal] the world's half reaches %.2f m beyond the cut\n", arcam::g_portalDepthM);
+                            Vulkan::BufferCreateInfo bi = {}; bi.size = VkDeviceSize(nf) * 12u; bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT; bi.domain = Vulkan::BufferDomain::Device;
+                            g_gpu.farBuf = dev.create_buffer(bi, s_far.data()); g_gpu.farCount = uint32_t(nf);
+                        }
+                        Target &fd = g_gpu.farDepth[arcam::g_eye >= 0 ? arcam::g_eye : 0];
+                        if (!fd.img || fd.img->get_width() != dt.img->get_width() || fd.img->get_height() != dt.img->get_height())
+                        {
+                            auto fci = Vulkan::ImageCreateInfo::render_target(dt.img->get_width(), dt.img->get_height(), VK_FORMAT_D32_SFLOAT);
+                            fci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+                            fd.img = dev.create_image(fci); fd.layout = VK_IMAGE_LAYOUT_UNDEFINED; fd.cleared = false;
+                        }
+                        toAttachment(*cmd, fd, true);
+                        Vulkan::RenderPassInfo rpf = {};
+                        rpf.depth_stencil = &fd.img->get_view();
+                        rpf.op_flags = Vulkan::RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT | Vulkan::RENDER_PASS_OP_CLEAR_DEPTH_STENCIL_BIT;
+                        rpf.clear_depth_stencil.depth = 0.0f;
+                        cmd->begin_render_pass(rpf);
+                        cmd->set_opaque_state(); cmd->set_cull_mode(VK_CULL_MODE_NONE);
+                        if (g_gpu.farBuf && g_gpu.farCount)
+                        {
+                            const uint32_t w = fd.img->get_width(), h = fd.img->get_height();
+                            VkViewport vp = {}; vp.width = float(w); vp.height = float(h); vp.maxDepth = 1.0f; cmd->set_viewport(vp);
+                            VkRect2D sr = {}; sr.extent.width = w; sr.extent.height = h; cmd->set_scissor(sr);
+                            struct { float vp[4][4]; float region[4]; float view[4]; } op = {};
+                            std::memcpy(op.vp, arcam::g.vp, sizeof(op.vp));
+                            op.region[0] = arcam::g_region[0]; op.region[1] = arcam::g_region[1];
+                            op.view[2] = float(w) / float(g_gpu.scale); op.view[3] = float(h) / float(g_gpu.scale);
+                            cmd->set_program(g_gpu.progOccl);
+                            cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+                            cmd->set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0);
+                            cmd->set_vertex_binding(0, *g_gpu.farBuf, 0, 12);
+                            cmd->set_depth_test(true, true); cmd->set_depth_compare(VK_COMPARE_OP_GREATER_OR_EQUAL);
+                            cmd->set_color_write_mask(0u);
+                            cmd->push_constants(&op, 0, sizeof(op));
+                            cmd->draw(g_gpu.farCount);
+                        }
+                        cmd->end_render_pass();
+                    }
+                }
                 cmd->begin_render_pass(rp);
                 cmd->set_opaque_state();   // Granite's fresh state has a zero colour write mask
                 cmd->set_cull_mode(VK_CULL_MODE_NONE);
@@ -1772,6 +2426,7 @@ namespace seamvk
                     VkRect2D sr = {}; sr.extent.width = ct.img->get_width(); sr.extent.height = ct.img->get_height();
                     cmd->set_scissor(sr);
                 }
+                if (occlNow) drawOccl(ct.img->get_width(), ct.img->get_height());
                 inPass = true; ++g_gpu.passes;
                 curFbp = t.fbp; curZbp = zbp;
             }
@@ -1801,6 +2456,7 @@ namespace seamvk
                 if (d.kind == 0)
                 {
                     cmd->set_program(st ? g_gpu.progGsSt : g_gpu.progGs);
+                    arcam::fillGs(static_cast<float *>(cmd->allocate_constant_data(0, 5, 64 * sizeof(float))), d, f);   // [arcam]
                     cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
                     cmd->set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
                     cmd->set_vertex_attrib(1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16);
@@ -1815,16 +2471,19 @@ namespace seamvk
                 else
                 {
                     cmd->set_program(st ? g_gpu.progSeamSt : g_gpu.progSeam);
+                    std::memcpy(cmd->allocate_constant_data(0, 6, sizeof(arcam::g_portal.planes)), arcam::g_portal.planes, sizeof(arcam::g_portal.planes));   // [arportal]
                     cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
                     cmd->set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
                     cmd->set_vertex_attrib(1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16);
                     cmd->set_vertex_attrib(2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32);
                     cmd->set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 48);
-                    Consts c1; std::memcpy(&c1, &d.c, sizeof(Consts));
+                    GpuConsts g1; std::memcpy(&g1.c, &d.c, sizeof(Consts));
+                    Consts &c1 = g1.c;
                     c1.misc[1] = float(d.hostPass);
                     static const bool s_flat = [](){ const char *v = std::getenv("PS2X_SEAMVK_FLAT"); return v && v[0] && v[0] != '0'; }();
                     if (s_flat) c1.misc[3] = 1.0f;   // PS2X_SEAMVK_FLAT=1: the seam's meshes in a flat colour per program (coverage diagnostics)
-                    bindConsts(*cmd, dev, &c1, 1);
+                    arcam::apply(g1, d);
+                    bindConsts(*cmd, dev, &g1, 1);
                     const float zero = 0.0f; cmd->push_constants(&zero, offsetof(PC, texInfo) + 8u, 4u);
                     void *vb = cmd->allocate_vertex_data(0, VkDeviceSize(64) * d.count, 64);
                     uint8_t *dst = static_cast<uint8_t *>(vb);
@@ -1872,12 +2531,13 @@ namespace seamvk
                     const seamgs::Draw &d0 = f.draws[b[0]];
                     bindDraw(*cmd, d0, sc, 0);
                     cmd->set_program(stencilDate() ? g_gpu.progSeamSt : g_gpu.progSeam);
+                    std::memcpy(cmd->allocate_constant_data(0, 6, sizeof(arcam::g_portal.planes)), arcam::g_portal.planes, sizeof(arcam::g_portal.planes));   // [arportal]
                     cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
                     cmd->set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
                     cmd->set_vertex_attrib(1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16);
                     cmd->set_vertex_attrib(2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32);
                     cmd->set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);   // (unused by batched programs; keep it inside the 48-byte stride)
-                    static std::vector<Consts> cvec; cvec.resize(b.size()); Consts *carr = cvec.data();
+                    static std::vector<GpuConsts> cvec; cvec.resize(b.size()); GpuConsts *carr = cvec.data();
                     uint32_t total = 0; for (uint32_t k : b) total += f.draws[k].count + 2u;
                     // vertices stay at their 48-byte source stride, one block copy per chunk; the chunk index is found by
                     // vertex range in the shader (Consts.range.x), so nothing is written per vertex
@@ -1887,8 +2547,9 @@ namespace seamvk
                     for (size_t k = 0; k < b.size(); ++k)
                     {
                         const seamgs::Draw &e = f.draws[b[k]];
-                        std::memcpy(&carr[k], &e.c, sizeof(Consts)); carr[k].misc[1] = float(e.hostPass); if (s_flat) carr[k].misc[3] = 1.0f;
-                        carr[k].range[0] = float(o); carr[k].range[1] = carr[k].range[2] = carr[k].range[3] = 0.0f;
+                        std::memcpy(&carr[k].c, &e.c, sizeof(Consts)); carr[k].c.misc[1] = float(e.hostPass); if (s_flat) carr[k].c.misc[3] = 1.0f;
+                        carr[k].c.range[0] = float(o); carr[k].c.range[1] = carr[k].c.range[2] = carr[k].c.range[3] = 0.0f;
+                        arcam::apply(carr[k], e);
                         const uint8_t *src = f.verts.data() + e.vertOff;
                         if (k) { std::memcpy(vb + size_t(o) * 48u, src, 48u); ++o; }                                              // degenerate join: this chunk's first vertex ...
                         std::memcpy(vb + size_t(o) * 48u, src, size_t(e.count) * 48u); o += e.count;
@@ -1912,6 +2573,205 @@ namespace seamvk
         if (inPass) cmd->end_render_pass();
         g_gpu.msLoop += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tL0).count();
         tsMark(*cmd, 4);
+        };   // [arxr] drawScene
+#if defined(PS2X_HAVE_ARXR)
+        // [arxr] The headset: wait for the runtime's frame slot, then the frame list once per eye through that eye's camera,
+        // each scene buffer copied into the eye's swapchain image with coverage alpha (passthrough shows around the fighters).
+        // The commands are submitted (and flushed to the queue) before the images go back to the runtime. The desktop window
+        // then shows the right eye's picture.
+        const bool arFrame = arxr::wanted() && arxr::beginFrame();
+        if (arFrame)
+        {
+            bool used[2] = { false, false }, sceneSeen = false;
+            for (int eye = 0; eye < 2; ++eye)
+            {
+                arcam::g_eye = eye; arcam::g_sceneFbp = ~0u;
+                drawScene();
+                auto it = g_gpu.targets.find(arcam::g_sceneFbp);
+                // no AR scene this frame (menus, loading): the eye image is still sent, transparent (plus the placement
+                // ray) -- Link turns the headset BLACK when only the passthrough layer arrives (21.10., as in the
+                // Cyberpunk portal on 20.10.)
+                Target *stp = (it != g_gpu.targets.end() && it->second.img) ? &it->second : nullptr;
+                if (stp) sceneSeen = true;
+                {   // PS2X_AR_EYEDUMP=<dir>: the left eye's scene buffer every 600th headset frame (what goes to the headset,
+                    // checkable on the PC without a headset screenshot)
+                    static const char *s_dir = std::getenv("PS2X_AR_EYEDUMP");
+                    static uint32_t s_n = 0;
+                    if (stp && s_dir && eye == 0 && (++s_n % 1500u) == 0u)
+                    {
+                        dev.submit(cmd); cmd = dev.request_command_buffer();
+                        char suf[32]; std::snprintf(suf, sizeof(suf), "_eye0_f%u", s_n);
+                        dumpTargets(dev, s_dir, suf);
+                    }
+                }
+                uint32_t ew = 0, eh = 0;
+                Vulkan::ImageView *dst = arxr::acquireEye(eye, ew, eh);
+                if (!dst) continue;
+                used[eye] = true;
+                // [arcover] the scene's depth and this eye's occluder-only depth, read by the eye pass
+                Target *sd = (stp && g_gpu.sceneDepth && g_gpu.sceneDepth->img && g_gpu.occDepth[eye].img) ? g_gpu.sceneDepth : nullptr;
+                if (stp) toSampled(*cmd, *stp);
+                if (sd) { toSampledDepth(*cmd, *sd); toSampledDepth(*cmd, g_gpu.occDepth[eye]); if (g_gpu.farDepth[eye].img) toSampledDepth(*cmd, g_gpu.farDepth[eye]); }
+                Vulkan::RenderPassInfo rp = {};
+                rp.num_color_attachments = 1; rp.color_attachments[0] = dst;
+                rp.store_attachments = 1u << 0; rp.clear_attachments = 1u << 0;   // cleared to (0,0,0,0): transparent
+                { static const int s_qt = [](){ const char *v = std::getenv("PS2X_AR_QUADTEST"); return v && v[0] ? std::atoi(v) : 0; }(); if (s_qt == 3) rp.clear_color[0].float32[3] = 1.0f; }   // 3: opaque black eye images
+                cmd->begin_render_pass(rp);
+                cmd->set_opaque_state(); cmd->set_cull_mode(VK_CULL_MODE_NONE);
+                {   // [gsviewport] the eye image's own viewport and scissor (inherited from the scene pass otherwise)
+                    VkViewport vp = {}; vp.width = float(ew); vp.height = float(eh); vp.maxDepth = 1.0f; cmd->set_viewport(vp);
+                    VkRect2D sr = {}; sr.extent.width = ew; sr.extent.height = eh; cmd->set_scissor(sr);
+                }
+                if (stp)
+                {
+                Target &st = *stp;
+                cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+                cmd->set_program(g_gpu.progArEye);
+                cmd->set_texture(0, 0, st.img->get_view(), Vulkan::StockSampler::LinearClamp);
+                cmd->set_texture(0, 1, sd ? sd->img->get_view() : st.img->get_view(), Vulkan::StockSampler::NearestClamp);
+                cmd->set_texture(0, 2, sd ? g_gpu.occDepth[eye].img->get_view() : st.img->get_view(), Vulkan::StockSampler::NearestClamp);
+                PresentPC ppc = {};
+                const float tw = float(st.img->get_width()), th = float(st.img->get_height());
+                const float rw = arcam::g_region[0] * float(g_gpu.scale), rh = arcam::g_region[1] * float(g_gpu.scale);   // the displayed region (scene scissor)
+                ppc.src[0] = 0.0f; ppc.src[1] = 0.0f; ppc.src[2] = rw / tw; ppc.src[3] = rh / th;
+                ppc.dst[0] = -1.0f; ppc.dst[1] = -1.0f; ppc.dst[2] = 1.0f; ppc.dst[3] = 1.0f;
+                ppc.alpha[0] = 1.0f; ppc.taps[2] = 1.0f; ppc.taps[3] = sd ? 1.0f : 0.0f;   // coverage from depth when both depths are there
+                ppc.alpha[1] = (arcam::g_portal.on && arcam::g_portal.farSide) ? 1.0f : 0.0f;   // [arportal] the player stands in the world: all of it opaque
+                cmd->push_constants(&ppc, 0, sizeof(ppc));
+                cmd->draw(4);
+                if (sd && arcam::g_portal.on)
+                {   // [arportal] the cut plane, drawn per eye: through it the world (opaque), at its edge the glitch; from
+                    // the world side the real room through it (the eye images' own coverage there)
+                    float evp[4][4];
+                    if (arxr::eyeVP(eye, evp) && g_gpu.farDepth[eye].img)
+                    {
+                        drawPortalPass(*cmd, st, *sd, g_gpu.occDepth[eye], g_gpu.farDepth[eye], evp, float(ew), float(eh), rw / tw, rh / th);
+                    }
+                }
+                }
+                {
+                    float evpw[4][4];
+                    if (arxr::eyeVP(eye, evpw)) drawScanWave(*cmd, evpw, eye == 0);
+                }
+                {   // [arplace] the spawn-point ray and ring, over the fight (no depth: always visible while aiming)
+                    static std::vector<float> s_mk(3 * 1024);
+                    float col[4];
+                    const size_t nv = arxr::placementGeometry(s_mk.data(), 1024, col);
+                    struct { float vp[4][4]; float color[4]; } mp = {};
+                    if (nv && arxr::eyeVP(eye, mp.vp))
+                    {
+                        std::memcpy(mp.color, col, sizeof(col));
+                        float *dstv = static_cast<float *>(cmd->allocate_vertex_data(0, nv * 12u, 12));
+                        std::memcpy(dstv, s_mk.data(), nv * 12u);
+                        cmd->set_program(g_gpu.progMarker);
+                        cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+                        cmd->set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0);
+                        cmd->set_cull_mode(VK_CULL_MODE_NONE);
+                        cmd->set_depth_test(false, false);
+                        cmd->set_blend_enable(true);
+                        cmd->set_blend_factors(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);   // (src, dst) for colour and alpha: premultiplied over
+                        cmd->set_blend_op(VK_BLEND_OP_ADD);
+                        cmd->push_constants(&mp, 0, sizeof(mp));
+                        cmd->draw(uint32_t(nv));
+                    }
+                }
+                cmd->end_render_pass();
+            }
+            arcam::g_eye = -1;
+            // [armenu] no fight in the room this frame (menus, character select, loading): the game's own screen floats
+            // in front of the player -- the previous frame's composed output (it is composed after this block)
+            bool menuUsed = false;
+            {
+                static bool s_haveOut = false;
+                // [arblink] During a fight the game screen comes only after the fighters have been missing for 2 s, and it
+                // stays until they have been back for half a second. The game draws no fighters at all while its camera
+                // shows only the sky or the ground (a fighter knocked high or held at the room's wall: 0.1 .. 1.1 s, often
+                // three gaps in a row) and in the story's talk before a fight (~20 s). The game screen came and went with
+                // every such gap -- the whole TV picture blinked in front of the player, Goku's orange first (Manuel
+                // 10.11.; 12.11.: 5 to 9 switches per Raditz fight). In a shorter gap the room stays, the HUD panel with it.
+                static std::chrono::steady_clock::time_point s_lastScene{}, s_sceneSince{};
+                static bool s_screenUp = false;
+                const auto tNow = std::chrono::steady_clock::now();
+                if (sceneSeen) { if (s_sceneSince == std::chrono::steady_clock::time_point{}) s_sceneSince = tNow; s_lastScene = tNow; }
+                else s_sceneSince = {};
+                const bool inFight = arcam::fightState();
+                bool screenWanted;
+                if (!inFight) screenWanted = !sceneSeen;   // menus, results, loading: as soon as the room has no fight
+                else if (s_screenUp) screenWanted = !(sceneSeen && tNow - s_sceneSince >= std::chrono::milliseconds(500));
+                else screenWanted = !sceneSeen && (s_lastScene == std::chrono::steady_clock::time_point{} || tNow - s_lastScene >= std::chrono::seconds(2));
+                arxr::setFighterGap(inFight && !sceneSeen && !screenWanted);
+                const bool screenNow = screenWanted && s_haveOut && g_gpu.out;
+                auto hit = g_gpu.targets.find(arcam::kHudFbp);
+                Target *hud = (!screenNow && sceneSeen && arcam::hudDrawnThisFrame() && hit != g_gpu.targets.end() && hit->second.img) ? &hit->second : nullptr;
+                s_screenUp = screenNow;
+                if (hud)
+                {   // [arhud] the fight's HUD target (its display region, coverage alpha) onto the floating panel
+                    const uint32_t rw = uint32_t(arcam::g_hudRegion[0]) * g_gpu.scale, rh = uint32_t(arcam::g_hudRegion[1]) * g_gpu.scale;
+                    if (Vulkan::ImageView *mv = arxr::acquireMenu(rw, rh, true))
+                    {
+                        menuUsed = true;
+                        toSampled(*cmd, *hud);
+                        Vulkan::RenderPassInfo rp = {};
+                        rp.num_color_attachments = 1; rp.color_attachments[0] = mv; rp.store_attachments = 1u << 0; rp.clear_attachments = 1u << 0;
+                        cmd->begin_render_pass(rp);
+                        cmd->set_opaque_state(); cmd->set_cull_mode(VK_CULL_MODE_NONE);
+                        { VkViewport vp = {}; vp.width = float(rw); vp.height = float(rh); vp.maxDepth = 1.0f; cmd->set_viewport(vp); VkRect2D sr = {}; sr.extent.width = rw; sr.extent.height = rh; cmd->set_scissor(sr); }
+                        cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+                        cmd->set_program(g_gpu.progArEye);
+                        cmd->set_texture(0, 0, hud->img->get_view(), Vulkan::StockSampler::LinearClamp);
+                        cmd->set_texture(0, 1, hud->img->get_view(), Vulkan::StockSampler::NearestClamp);   // (unused: taps.w = 0)
+                        cmd->set_texture(0, 2, hud->img->get_view(), Vulkan::StockSampler::NearestClamp);
+                        PresentPC ppc = {};
+                        ppc.src[2] = float(rw) / float(hud->img->get_width()); ppc.src[3] = float(rh) / float(hud->img->get_height());
+                        ppc.dst[0] = -1.0f; ppc.dst[1] = -1.0f; ppc.dst[2] = 1.0f; ppc.dst[3] = 1.0f; ppc.alpha[0] = 1.0f; ppc.taps[2] = 1.0f;
+                        cmd->push_constants(&ppc, 0, sizeof(ppc));
+                        cmd->draw(4);
+                        cmd->end_render_pass();
+                    }
+                }
+                // [arhud] a single fight frame without the fighters (a loading hitch) does not switch to the game screen: it
+                // blinked over the fight, and the HUD panel was placed anew (the HUD quad stays, arxr::endFrame) --
+                // [arblink] screenNow above holds that back for every gap shorter than 2 s
+                else if (screenNow)
+                    if (Vulkan::ImageView *mv = arxr::acquireMenu(g_gpu.w, g_gpu.h, false))
+                    {
+                        menuUsed = true;
+                        static const int s_quadTest = [](){ const char *v = std::getenv("PS2X_AR_QUADTEST"); return v && v[0] ? std::atoi(v) : 0; }();   // 1: solid red quad (is the layer shown at all?)
+                        cmd->image_barrier(*g_gpu.out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                        Vulkan::RenderPassInfo rp = {};
+                        rp.num_color_attachments = 1; rp.color_attachments[0] = mv; rp.store_attachments = 1u << 0; rp.clear_attachments = 1u << 0;
+                        if (s_quadTest == 1) { rp.clear_color[0].float32[0] = 1.0f; rp.clear_color[0].float32[3] = 1.0f; }
+                        cmd->begin_render_pass(rp);
+                        if (s_quadTest == 1) { cmd->end_render_pass(); goto quadDone; }
+                        cmd->set_opaque_state(); cmd->set_cull_mode(VK_CULL_MODE_NONE);
+                        {   // [gsviewport] viewport and scissor are inherited from the last pass (the eye image) otherwise
+                            VkViewport vp = {}; vp.width = float(g_gpu.w); vp.height = float(g_gpu.h); vp.maxDepth = 1.0f; cmd->set_viewport(vp);
+                            VkRect2D sr = {}; sr.extent.width = g_gpu.w; sr.extent.height = g_gpu.h; cmd->set_scissor(sr);
+                        }
+                        cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+                        cmd->set_program(g_gpu.progPresent);
+                        cmd->set_texture(0, 0, g_gpu.out->get_view(), Vulkan::StockSampler::LinearClamp);
+                        PresentPC ppc = {};
+                        ppc.src[2] = 1.0f; ppc.src[3] = 1.0f; ppc.dst[0] = -1.0f; ppc.dst[1] = -1.0f; ppc.dst[2] = 1.0f; ppc.dst[3] = 1.0f;
+                        ppc.alpha[0] = 1.0f; ppc.taps[2] = 1.0f;
+                        cmd->push_constants(&ppc, 0, sizeof(ppc));
+                        cmd->draw(4);
+                        cmd->end_render_pass();
+                        quadDone:;
+                    }
+                s_haveOut = true;   // from the second headset frame on, `out` holds a composed frame (TRANSFER_SRC)
+            }
+            dev.submit(cmd); dev.flush_frame();
+            cmd = dev.request_command_buffer();
+            for (int eye = 0; eye < 2; ++eye) if (used[eye]) arxr::releaseEye(eye);
+            if (menuUsed) arxr::releaseMenu();
+        }
+        else drawScene();
+        if (arxr::wanted()) arxr::endFrame();
+#else
+        drawScene();
+#endif
 
         // ---- compose the CRTC circuits into the output frame ----
         const uint32_t en1 = (uint32_t)(priv.pmode & 1u), en2 = (uint32_t)((priv.pmode >> 1) & 1u);
@@ -1953,6 +2813,79 @@ namespace seamvk
             if (en2 && !sameBuf) composeCircuit(*cmd, priv.dispfb2, priv.display2, 1.0f, false, f, 1);
             if (en1) composeCircuit(*cmd, priv.dispfb1, priv.display1, (en2 && !sameBuf) ? (mmod ? alp / 255.0f : 0.5f) : 1.0f, en2 && !sameBuf, f, 0);
             cmd->end_render_pass();
+        }
+        {   // [arportal] PS2X_AR_DESKEYE=1 (desktop orbit view): what the headset's eye image shows, composited the way the
+            // headset does it (premultiplied over the passthrough; here a grey stand-in) -- the eye pass's coverage and
+            // the portal pass, checkable without the headset. (From the world side the headset's portal pass replaces
+            // the eye image's pixels; blended here, that case is only approximate.)
+            auto it = g_gpu.targets.find(arcam::g_sceneFbp);
+            if (deskEyeOn())
+            {
+                static uint32_t s_n = 0;
+                if (s_n++ % 300u == 0u)
+                    std::fprintf(stderr, "[arportal] desk eye: valid %d, scene 0x%x %s, scene depth %s, occluder depth %s, portal %s\n", int(arcam::g.valid), arcam::g_sceneFbp,
+                                 it != g_gpu.targets.end() ? "found" : "missing", g_gpu.sceneDepth && g_gpu.sceneDepth->img ? "yes" : "no", g_gpu.occDepth[0].img ? "yes" : "no", arcam::g_portal.on ? "on" : "off");
+            }
+            if (deskEyeOn() && !arxr::wanted() && arcam::g.valid && it != g_gpu.targets.end() && it->second.img && g_gpu.sceneDepth && g_gpu.sceneDepth->img && g_gpu.occDepth[0].img)
+            {
+                Target &st = it->second, &sd = *g_gpu.sceneDepth, &oc = g_gpu.occDepth[0];
+                toSampled(*cmd, st); toSampledDepth(*cmd, sd); toSampledDepth(*cmd, oc); if (g_gpu.farDepth[0].img) toSampledDepth(*cmd, g_gpu.farDepth[0]);
+                // 1. the eye image, exactly as the headset gets it (cleared transparent, no blending)
+                static Vulkan::ImageHandle s_eye;
+                if (!s_eye || s_eye->get_width() != g_gpu.w || s_eye->get_height() != g_gpu.h)
+                {
+                    auto ci = Vulkan::ImageCreateInfo::render_target(g_gpu.w, g_gpu.h, VK_FORMAT_R8G8B8A8_UNORM);
+                    ci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+                    s_eye = dev.create_image(ci);
+                }
+                cmd->image_barrier(*s_eye, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                Vulkan::RenderPassInfo rp = {};
+                rp.num_color_attachments = 1; rp.color_attachments[0] = &s_eye->get_view();
+                rp.clear_attachments = 1u << 0; rp.store_attachments = 1u << 0;
+                cmd->begin_render_pass(rp);
+                VkViewport vp = {}; vp.width = float(g_gpu.w); vp.height = float(g_gpu.h); vp.maxDepth = 1.0f; cmd->set_viewport(vp);
+                VkRect2D sr = {}; sr.extent.width = g_gpu.w; sr.extent.height = g_gpu.h; cmd->set_scissor(sr);
+                cmd->set_opaque_state(); cmd->set_cull_mode(VK_CULL_MODE_NONE);
+                const float tw = float(st.img->get_width()), th = float(st.img->get_height());
+                const float rw = arcam::g_region[0] * float(g_gpu.scale), rh = arcam::g_region[1] * float(g_gpu.scale);
+                cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+                cmd->set_program(g_gpu.progArEye);
+                cmd->set_texture(0, 0, st.img->get_view(), Vulkan::StockSampler::LinearClamp);
+                cmd->set_texture(0, 1, sd.img->get_view(), Vulkan::StockSampler::NearestClamp);
+                cmd->set_texture(0, 2, oc.img->get_view(), Vulkan::StockSampler::NearestClamp);
+                PresentPC ppc = {};
+                ppc.src[2] = rw / tw; ppc.src[3] = rh / th; ppc.dst[0] = -1.0f; ppc.dst[1] = -1.0f; ppc.dst[2] = 1.0f; ppc.dst[3] = 1.0f;
+                ppc.alpha[0] = 1.0f; ppc.alpha[1] = (arcam::g_portal.on && arcam::g_portal.farSide) ? 1.0f : 0.0f; ppc.taps[2] = 1.0f; ppc.taps[3] = 1.0f;
+                cmd->push_constants(&ppc, 0, sizeof(ppc));
+                cmd->draw(4);
+                if (g_gpu.farDepth[0].img) { drawPortalPass(*cmd, st, sd, oc, g_gpu.farDepth[0], arcam::g.vp, float(g_gpu.w), float(g_gpu.h), rw / tw, rh / th); }
+                cmd->end_render_pass();
+                // 2. over a grey stand-in for the passthrough, as the compositor lays it over the camera image
+                cmd->image_barrier(*s_eye, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                Vulkan::RenderPassInfo rq = {};
+                rq.num_color_attachments = 1; rq.color_attachments[0] = &g_gpu.out->get_view();
+                rq.clear_attachments = 1u << 0; rq.store_attachments = 1u << 0;
+                rq.clear_color[0].float32[0] = 0.30f; rq.clear_color[0].float32[1] = 0.30f; rq.clear_color[0].float32[2] = 0.33f; rq.clear_color[0].float32[3] = 1.0f;
+                cmd->begin_render_pass(rq);
+                cmd->set_viewport(vp); cmd->set_scissor(sr);
+                cmd->set_opaque_state(); cmd->set_cull_mode(VK_CULL_MODE_NONE);
+                cmd->set_blend_enable(true);
+                cmd->set_blend_factors(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);   // (src, dst): premultiplied over
+                cmd->set_blend_op(VK_BLEND_OP_ADD);
+                cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+                cmd->set_program(g_gpu.progArEye);
+                cmd->set_texture(0, 0, s_eye->get_view(), Vulkan::StockSampler::LinearClamp);
+                cmd->set_texture(0, 1, s_eye->get_view(), Vulkan::StockSampler::NearestClamp);
+                cmd->set_texture(0, 2, s_eye->get_view(), Vulkan::StockSampler::NearestClamp);
+                PresentPC pq = {};
+                pq.src[2] = 1.0f; pq.src[3] = 1.0f; pq.dst[0] = -1.0f; pq.dst[1] = -1.0f; pq.dst[2] = 1.0f; pq.dst[3] = 1.0f;
+                pq.alpha[0] = 1.0f; pq.alpha[2] = 1.0f; pq.taps[2] = 1.0f;   // alpha.z: the image as it is
+                cmd->push_constants(&pq, 0, sizeof(pq));
+                cmd->draw(4);
+                cmd->end_render_pass();
+            }
         }
         cmd->image_barrier(*g_gpu.out, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
@@ -2106,3 +3039,6 @@ namespace seamvk
         }
     }
 }
+
+// [arstick] for ar_xr.cpp: the game camera's horizontal forward / screen-right in game space (the frame camera's inverse)
+bool arcamScreenAxes(float fwd[3], float right[3]) { return seamvk::arcam::screenAxes(fwd, right); }

@@ -14,6 +14,10 @@
 extern std::atomic<uint64_t> g_bt3FrameCount;   // [input] defined in game_overrides.cpp
 static inline unsigned long long ps2xInputLogFrame() { return (unsigned long long)g_bt3FrameCount.load(std::memory_order_relaxed); }
 
+// [arxr] set by the headset code (ar_xr.cpp): returns true with a full pad (active-low buttons, analog 0..255) while
+// the Quest controllers supply player 1's input; null without the headset build
+extern "C" { bool (*ps2xExtraPad)(int port, uint16_t *buttons, uint8_t *lx, uint8_t *ly, uint8_t *rx, uint8_t *ry) = nullptr; }
+
 namespace ps2_stubs
 {
     namespace
@@ -324,7 +328,14 @@ namespace ps2_stubs
                     else
                     {
                         state = PadInputState{};   // nothing recorded for this frame: neutral, never a live pad
+                        // [arxr] ... except the headset's controllers, once the recording is over (player 1)
+                        if (ps2xExtraPad && port == 0 && slot == 0) ps2xExtraPad(port, &state.buttons, &state.lx, &state.ly, &state.rx, &state.ry);
                     }
+                }
+                else if (ps2xExtraPad && port == 0 && slot == 0)
+                {   // [arxr] the Quest controllers as player 1's pad while the headset session runs (keyboard otherwise)
+                    PadInputState xr;
+                    if (ps2xExtraPad(port, &xr.buttons, &xr.lx, &xr.ly, &xr.rx, &xr.ry)) state = xr;
                 }
                 else if (std::FILE *h = recFile)
                 {

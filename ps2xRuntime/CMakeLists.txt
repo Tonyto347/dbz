@@ -707,6 +707,7 @@ src/lib/ps2x_mainmenu.cpp       # [mainmenu] the main-menu lifecycle gate (start
 src/lib/ps2x_injected.cpp       # [injected] function registry for cloned guest code
     src/lib/ps2_eeprof.cpp
     src/lib/ps2_stepcensus.cpp
+    src/lib/ar_room_collision.cpp
     src/lib/ps2_seamprobe.cpp   # [seamprobe] Phase 0 of docs/NATIVE-RENDER-SEAM.md
     src/lib/ps2_seammesh.cpp    # [seam] Phases 1-3: importer, host transform, verify/skip
     src/lib/ps2_fiber.cpp
@@ -1151,6 +1152,20 @@ if (_seamvk)
     target_compile_definitions(ps2_runtime PUBLIC PS2X_HAVE_SEAMVK=1)
     target_compile_definitions(ps2x_settings PRIVATE PS2X_HAVE_SEAMVK=1)   # [fesettings] same: without it the front end showed (and would save) OpenGL for a saved "native"
     message(STATUS "[seamvk] native Vulkan renderer enabled")
+    # [arxr] The AR headset output (OpenXR over Meta Quest Link; off unless PS2X_AR_XR=1 at run time). The loader is
+    # linked statically, so the runner needs no extra DLL; the runtime itself is whatever OpenXR runtime is active.
+    if (NOT PS2X_DISABLE_ARXR)
+        include(FetchContent)
+        set(DYNAMIC_LOADER OFF CACHE BOOL "" FORCE)
+        set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(BUILD_API_LAYERS OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(openxr GIT_REPOSITORY https://github.com/KhronosGroup/OpenXR-SDK.git GIT_TAG release-1.0.34)
+        FetchContent_MakeAvailable(openxr)
+        target_sources(ps2_runtime PRIVATE src/lib/ar_xr.cpp)
+        target_link_libraries(ps2_runtime PUBLIC openxr_loader)
+        target_compile_definitions(ps2_runtime PUBLIC PS2X_HAVE_ARXR=1)
+        message(STATUS "[arxr] AR headset output (OpenXR 1.0.34, static loader) enabled")
+    endif()
 else()
     message(STATUS "[seamvk] native Vulkan renderer not built (no Granite at ${PS2X_GRANITE_DIR}, or PS2X_DISABLE_SEAMVK)")
 endif()

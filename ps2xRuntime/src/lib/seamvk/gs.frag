@@ -112,6 +112,7 @@ void main()
     // FBA forces bit 7 of the alpha WRITTEN to the frame; the blend factor As is the source alpha before that (the HUD's
     // additive flashes carry vertex alpha 0 with FBA set: they add nothing but leave the mask bit behind).
     float aStored = ((flags & 32) != 0 && a255 < 128.0) ? a255 + 128.0 : a255;
+
     STENCIL_OUT(aStored);
     outColor = vec4(c.rgb, aStored / 255.0);
     float fac = a255 / 128.0;

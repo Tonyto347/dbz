@@ -19,6 +19,9 @@ struct Consts
     vec4 misc;         // x = program, y = pass index within the packet, z = qw16.x scale (effects), w = flat-colour debug
     vec4 view;         // ofx, ofy, width, height in GS pixels
     vec4 range;        // x = first vertex index of this chunk within the batch
+    vec4 arInv[4];     // [arcam] the game camera's screen matrix inverted (screen -> world)
+    vec4 arVP[4];      // [arcam] the AR camera: world -> clip (reverse-Z, Vulkan y down)
+    vec4 arP;          // [arcam] x = on, y/z = displayed region in target pixels
 };
 // [batch] up to 128 chunks share one draw: each vertex carries its chunk's index in inA3.w (pc.texInfo.z = 1), so the
 // per-chunk constants (bone matrices, pass index) come from this array instead of one draw per VU chunk.
@@ -30,7 +33,10 @@ layout(location = 1) out vec3 vTex;   // (s, t, 1): perspective-interpolated by 
 layout(location = 2) out float vLit;
 layout(location = 3) out float vFog;
 layout(location = 4) flat out vec4 vRect;   // [spriterect] none for meshes
-out float gl_ClipDistance[2];
+out float gl_ClipDistance[6];
+// [arportal] the portal's cut (and while it opens, the four planes through the eye along the opening's edges): a chunk
+// with arP.w = 1 (the arena itself) is drawn only where dot(pl.xyz, world) + pl.w >= 0 for all six
+layout(std140, set = 0, binding = 6) uniform ArPortal { vec4 pl[6]; } arp;
 
 vec4 xf1(vec4 r[4], vec3 v) { return r[0] * v.x + r[1] * v.y + r[2] * v.z + r[3]; }          // MADDw with vf00.w = 1
 vec4 xfw(vec4 r[4], vec4 v) { return r[0] * v.x + r[1] * v.y + r[2] * v.z + r[3] * v.w; }    // MADDw with v.w
@@ -53,6 +59,7 @@ void main()
     vec3 tex = vec3(0.0);
     vec4 col = vec4(1.0);
     float lit = 1.0;
+    vec3 skinned = vec3(0.0);   // [arcam] characters: the world position before the game camera
     if (prog == 0)
     {   // stage: P, float RGBA, T; screen = M1 * P (P.w term)
         screen = xfw(c.A, inP);
@@ -72,7 +79,7 @@ void main()
     {   // characters: two-bone skin about the pivots, then E
         vec3 pa = xf1(c.A, inP.xyz - c.pivA.xyz).xyz;
         vec3 pb = xf1(c.B, inP.xyz - c.pivB.xyz).xyz;
-        vec3 skinned = pb + (pa - pb) * inP.w;
+        skinned = pb + (pa - pb) * inP.w;
         screen = xf1(c.E, skinned);
         clipv = xf1(c.F, skinned);
         tex = inA2.xyz;
@@ -101,6 +108,31 @@ void main()
     // Exception: an orthographic screen matrix (rows 0..2 have no w term, w = row 3's constant) has no behind-camera
     // side, and its sign is whatever the game stored: the character silhouette passes (single-pass program into the
     // 256x256 shadow target, w = +862) would otherwise be negated into w < 0 and clipped away entirely.
+    if (c.arP.x > 0.5)
+    {   // [arcam] the same world point through the AR camera. Characters are skinned straight into world space; the
+        // stage and effects only exist as screen positions, so the game camera is undone (homogeneous, before any w sign
+        // convention). The clip x/y cover the displayed region (arP.yz target pixels from the target's origin), mapped
+        // into this target's NDC like the game's own vertices. Depth is reverse-Z (near / distance): GEQUAL keeps the
+        // nearest, as the GS z does. The game's clip planes belong to the game camera: off.
+        vec4 world;
+        if (prog >= 2) world = vec4(skinned, 1.0);
+        else { vec4 h = xfw(c.arInv, screen); world = vec4(h.xyz / h.w, 1.0); }
+        if (c.arP.w > 1.5)
+        {   // [arportal] sky / far backdrop (drawn with their own projection): only the direction from the game camera is
+            // right -- hung 2.5 km around the player's eye, like a skybox
+            vec4 h = xfw(c.arInv, screen);
+            vec3 dir = (h.xyz - arp.pl[4].xyz * h.w) * sign(h.w);
+            world = vec4(arp.pl[5].xyz + normalize(dir) * arp.pl[5].w, 1.0);
+        }
+        vec4 cl = xfw(c.arVP, world);
+        vec2 tpx = (cl.xy * 0.5 + 0.5 * cl.w) * c.arP.yz;                // target pixels * w
+        gl_Position = vec4(tpx / pc.view.zw * 2.0 - cl.w, cl.z, cl.w);
+        for (int k = 0; k < 4; ++k) gl_ClipDistance[k] = c.arP.w > 0.5 ? dot(arp.pl[k].xyz, world.xyz) + arp.pl[k].w : 1.0;
+        gl_ClipDistance[4] = 1.0; gl_ClipDistance[5] = 1.0;   // (pl[4] / pl[5] carry the game camera and the eye)
+        if (c.misc.w > 0.5) col = prog == 0 ? vec4(1.0, 0.3, 0.0, 1.0) : prog == 1 ? vec4(0.0, 0.0, 1.0, 1.0) : vec4(0.0, 1.0, 0.0, 1.0);
+        vColor = col; vTex = vec3(tex.xy, 1.0); vLit = lit; vFog = 1.0; vRect = vec4(-1.0);
+        return;
+    }
     vec4 M3 = prog == 0 || prog == 1 ? c.A[3] : c.E[3];
     vec3 Mw = prog == 0 || prog == 1 ? vec3(c.A[0].w, c.A[1].w, c.A[2].w) : vec3(c.E[0].w, c.E[1].w, c.E[2].w);
     bool ortho = all(equal(Mw, vec3(0.0)));
@@ -116,6 +148,7 @@ void main()
     float cw = abs(clipv.w);
     gl_ClipDistance[0] = cw - clipv.z;
     gl_ClipDistance[1] = cw + clipv.z;
+    gl_ClipDistance[2] = 1.0; gl_ClipDistance[3] = 1.0; gl_ClipDistance[4] = 1.0; gl_ClipDistance[5] = 1.0;
     if (prog == 3)
     {   // the single-pass character program computes the clip flags but never acts on them (its FCAND branch skips a
         // NOP): nothing is dropped. The shadow silhouette pass relies on that: its orthographic matrix puts z at -9e6

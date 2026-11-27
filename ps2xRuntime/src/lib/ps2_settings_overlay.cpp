@@ -225,9 +225,9 @@ namespace
             // switcher rather than a browser-style tab strip.
             ImGui::PushStyleColor(ImGuiCol_Tab,                 surface(0.0f));
             ImGui::PushStyleColor(ImGuiCol_TabHovered,          accent(0.20f));
-            ImGui::PushStyleColor(ImGuiCol_TabActive,           accent(0.14f));
-            ImGui::PushStyleColor(ImGuiCol_TabUnfocused,        surface(0.0f));
-            ImGui::PushStyleColor(ImGuiCol_TabUnfocusedActive,  accent(0.10f));
+            ImGui::PushStyleColor(ImGuiCol_TabSelected,          accent(0.14f));
+            ImGui::PushStyleColor(ImGuiCol_TabDimmed,          surface(0.0f));
+            ImGui::PushStyleColor(ImGuiCol_TabDimmedSelected,  accent(0.10f));
             ImGui::PushStyleColor(ImGuiCol_TableHeaderBg,       surface(1.0f));
             ImGui::PushStyleColor(ImGuiCol_TableRowBg,          surface(0.50f));
             ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt,       dbz(1.00f, 0.62f, 0.10f, 0.04f));

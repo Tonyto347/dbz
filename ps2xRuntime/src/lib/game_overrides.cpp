@@ -14,6 +14,11 @@ extern std::atomic<uint64_t> g_guestThreadCpuNs;
 
 // [skipforce] FMV-active latch (defined in ps2_gs_gpu.cpp); gates the forced skip button.
 extern std::atomic<uint32_t> g_ps2FmvActive;
+extern std::atomic<bool> g_ps2xStreamStarted;   // ps2_audio.cpp: the first music PCM or movie demux ([turbo])
+extern std::atomic<int> g_ps2xAfsTocsLoaded;    // Kernel/Stubs/CD.cpp [afstoc]: AFS tables of contents read completely
+extern std::atomic<bool> g_ps2xAfsTocBusy;
+extern "C" double ps2xAfsTocStallSec();          // Kernel/Stubs/CD.cpp [afstoc]: seconds the table being read has had no sector
+extern "C" const char *ps2xExeDirC();             // main.cpp
 extern std::atomic<uint32_t> g_ps2ForceSkipFrames;   // [skipforce] countdown poked by the FMV override
 
 // [framegate] vsync tick source, declared at file scope for the same reason as the above.
@@ -24,6 +29,11 @@ bool ps2HalfStepFightActive();
 void ps2HalfStepNoteLogic(uint64_t frame);
 void ps2AddrWatchEnable(const char *hex);
 void ps2StoreTraceEnable(const char *spec);
+void arRoomCollisionFrame(uint8_t *rdram);   // [arroom] ar_room_collision.cpp
+class PS2Runtime; void arRoomInstallHooks(PS2Runtime &runtime);   // [arroom]
+bool arRoomOwns(uint32_t guestAddr);   // [arroom] inside the room-mesh window (the demo walk guard lets it through)
+bool arRoomReplacesArena();              // [arring] ar_room_collision.cpp: the room is the arena's ground (no ring)
+bool arTakeWallCrash(uint32_t i);        // [arcrash] ar_room_collision.cpp: fighter i was knocked into the room
 extern std::atomic<uint64_t> g_workerFrameNs;   // [framegate] kick worker busy ns, last frame
 extern std::atomic<uint64_t> g_cdLoadReads, g_cdLoadBytes;
 extern std::atomic<uint64_t> g_cdReadSerial;   // [cdedge3] CD.cpp
@@ -133,6 +143,12 @@ extern const uint32_t g_ps2OverlayFunctionTableSlotCount;
 namespace ps2_stubs
 {
     uint16_t ps2xLivePadButtons(int player, uint8_t &lx, uint8_t &ly, uint8_t &rx, uint8_t &ry);
+}
+// [arpad] Pad.cpp: the headset controllers' pad (ar_xr.cpp sets it); null without the headset build
+extern "C" bool (*ps2xExtraPad)(int port, uint16_t *buttons, uint8_t *lx, uint8_t *ly, uint8_t *rx, uint8_t *ry);
+extern std::atomic<int> g_ps2xVblankTurbo;   // [turbo] Interrupt.cpp
+namespace ps2_stubs
+{
     uint32_t ps2RandCallCount();   // [dethash]
     uint64_t ps2RandState();      // [dethash]
     void     ps2RandRestore(uint64_t state, uint32_t calls);   // [savestate]
@@ -482,6 +498,7 @@ namespace
         return m;
     }
     static bool ps2xInPlayActive() { static const bool on = !ps2xInPlayMap().empty(); return on; }
+    static uint32_t ps2xInPlayLastFrame() { static const uint32_t last = ps2xInPlayMap().empty() ? 0u : uint32_t(ps2xInPlayMap().rbegin()->first >> 8); return last; }
     static bool ps2xInPlayLookup(uint32_t frame, uint32_t player, Ps2xPadSample &out)
     {
         const auto &m = ps2xInPlayMap();
@@ -689,9 +706,159 @@ extern "C" int ps2xNetServeSwapRead(unsigned long long slotId, unsigned long lon
         // config): a joiner is player 2, whose socket would otherwise poll the second-gamepad slot and
         // read nothing while the only controller sits on slot 0.
         const int liveSlot = (ps2NetActive() && static_cast<int>(socket & 3u) + 1 == ps2NetLocalPlayer()) ? 0 : static_cast<int>(socket & 3u);
-        const uint16_t buttons = ps2_stubs::ps2xLivePadButtons(liveSlot, lx, ly, rx, ry);
+        uint16_t buttons = ps2_stubs::ps2xLivePadButtons(liveSlot, lx, ly, rx, ry);
+        // [arpad] the headset's controllers are player 1's pad while the AR session has them (ar_xr.cpp); the
+        // keyboard / gamepad otherwise. THIS is the read the game makes (not Pad.cpp's, see the note below).
+        if (liveSlot == 0 && ps2xExtraPad)
+        {
+            uint16_t xb = 0xFFFFu; uint8_t xlx = 0x80u, xly = 0x80u, xrx = 0x80u, xry = 0x80u;
+            if (ps2xExtraPad(0, &xb, &xlx, &xly, &xrx, &xry))
+            {   // merged with the keyboard / gamepad (active-low: pressed on either); a deflected headset stick wins
+                buttons = static_cast<uint16_t>(buttons & xb);
+                auto off = [](uint8_t v) { return v < 0x70u || v > 0x90u; };
+                if (off(xlx) || off(xly)) { lx = xlx; ly = xly; }
+                if (off(xrx) || off(xry)) { rx = xrx; ry = xry; }
+            }
+        }
         uint8_t b0 = static_cast<uint8_t>(buttons & 0xffu);
         uint8_t b1 = static_cast<uint8_t>((buttons >> 8) & 0xffu);
+        // [autotitle] PS2X_AUTOTITLE=1: through the boot (state 0x01: logos, opening movie, title) by itself --
+        // START+CROSS taps while the movie plays (that skips it), START taps on the title ("Press START") -- and
+        // nothing once the main menu (or any other state) is up. State-driven, so it holds at any speed (the
+        // frame-keyed recording fired its presses during the movie under PS2X_TURBO and the game stayed at boot).
+        // PS2X_AUTOTITLE=2 (the release's quick start, 1.0.16): only as far as the New Game / Continue list -- the
+        // player picks there (Manuel 10.11.). Measured 10.11. by RAM watches over whole boots: the movie flag is ON on
+        // the title too (its background is a movie), so it cannot tell movie from title, and START / CROSS on the list
+        // pick its marked entry -- every rule built on the flag or on timing went on into the main menu. What tells:
+        // the title menu's object *(0x2ff160) (built by the START that ends the movie; a boot object sits there before
+        // the movie, so it counts only after it has been 0 once) and its phase word at obj - 0x1b0c: 0 while the title
+        // fades in, 3 when "Press START button" takes input, 2 once the list is open. So: START taps (START alone) while
+        // the movie runs (no object yet) and on phase 3, none while it fades in, and nothing at all from phase 2 on.
+        // Unknown layout (the word never reads 3): no taps -- the player presses START; never past the list.
+        // The movie is skipped only once its stream has run 1 s in real time (g_ps2xStreamStarted ends the turbo): a skip
+        // the moment it began -- in the headset the stream starts ~10 s later than on the desktop, inside the taps -- came
+        // with the runs where the title's music never started (10.11.; not proven to be the cause, the music is open).
+        static const int s_autoTitleMode = [](){ const char *v = std::getenv("PS2X_AUTOTITLE"); return v && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0; }();
+        if (s_autoTitleMode == 2 && liveSlot == 0 && g_bt3StateLive.load(std::memory_order_relaxed) == 0x01u)
+        {
+            static bool s_armed = false, s_done = false; static uint64_t s_tapEnd = 0, s_nextTap = 0, s_streamAt = 0;
+            const uint64_t fr = g_bt3FrameCount.load(std::memory_order_relaxed);
+            if (!s_streamAt && g_ps2xStreamStarted.load(std::memory_order_relaxed)) s_streamAt = fr;
+            // ... and only once all three AFS tables of contents are read ([afstoc]: a 1-entry one at lbn 0x7be, PZS3US1,
+            // then PZS3US2): the title opens its music from PZS3US2 the moment the movie is skipped, and with the table
+            // still being read it got the wrong position -- 63 sectors early, no music for the whole run (12.11., AR quick
+            // start). On the console the logos take long enough; here the quick start does not.
+            // (Never reached on another disc layout: the movie then plays and the player presses START, no dead end.)
+            const bool tocsReady = g_ps2xAfsTocsLoaded.load(std::memory_order_relaxed) >= 3 && !g_ps2xAfsTocBusy.load(std::memory_order_relaxed);
+            const bool movieSkippable = s_streamAt && fr >= s_streamAt + 60u && tocsReady;
+            auto word = [&](uint32_t a) { uint32_t v = 0; std::memcpy(&v, rdram + (a & PS2_RAM_MASK), 4); return v; };
+            const uint32_t menu = word(0x2ff160u) & 0x1FFFFFFFu;
+            const bool haveMenu = menu >= 0x102000u && menu < PS2_RAM_SIZE;
+            if (!menu && !s_armed) { s_armed = true; std::fprintf(stderr, "[autotitle] past the boot: START up to New Game / Continue\n"); }
+            if (s_armed && !s_done)
+            {
+                const uint32_t phase = haveMenu ? word(menu - 0x1b0cu) : 0xFFFFFFFFu;
+                if (haveMenu && phase == 2u) { s_done = true; std::fprintf(stderr, "[autotitle] New Game / Continue is up (frame %llu): the player picks\n", (unsigned long long)fr); }
+                else if (fr < s_tapEnd) b0 = static_cast<uint8_t>(b0 & ~0x08u);   // START (held for the tap)
+                else if (((!menu && movieSkippable) || (haveMenu && phase == 3u)) && fr >= s_nextTap)   // the movie, or "Press START button"
+                { s_tapEnd = fr + 6u; s_nextTap = fr + 40u; b0 = static_cast<uint8_t>(b0 & ~0x08u); }
+            }
+        }
+        static const bool s_autoTitle = s_autoTitleMode == 1;
+        if (s_autoTitle && liveSlot == 0 && g_bt3StateLive.load(std::memory_order_relaxed) == 0x01u)
+        {
+            // The memory card questions, read from the title's own object (*(0x2ff160), measured 27.10. by RAM dumps of
+            // two boots: +0x64 the question, +0x68 the cursor 0 = Yes / 1 = No, +0x1180 / +0x1200 the Yes / No buttons,
+            // 0x80001 = lit -- one of them lit = the dialog takes input). With an empty memory card (the release ships
+            // no save) "New Game" asks 0x14 "create a save file on the memory card?" with No preselected; No leads to
+            // 0x15 "start a new game without saving?". Plain CROSS taps answered No (the title came back forever), and
+            // a timed LEFT was lost while the dialog faded in -- then the game ran without ever saving. So: the cursor
+            // is read and set (LEFT / RIGHT flip it: two presses are back where they started), then CROSS --
+            // Yes to 0x14, the game writes its own save; No to 0x15, back to the first question. One tap at a time,
+            // each followed by a pause, so the next look sees what the last tap did.
+            static uint64_t s_tapEnd = 0, s_quietEnd = 0; static uint8_t s_tap0 = 0, s_tap1 = 0;
+            const uint64_t fr = g_bt3FrameCount.load(std::memory_order_relaxed);
+            auto word = [&](uint32_t a) { uint32_t v = 0; std::memcpy(&v, rdram + (a & PS2_RAM_MASK), 4); return v; };
+            const uint32_t title = word(0x2ff160u) & 0x1FFFFFFFu;
+            const bool haveTitle = title >= 0x100000u && title + 0x1204u < PS2_RAM_SIZE;
+            const uint32_t ask = haveTitle ? word(title + 0x64u) : 0u;
+            const bool lit = haveTitle && (word(title + 0x1180u) == 0x80001u || word(title + 0x1200u) == 0x80001u);
+            if (fr < s_tapEnd) { b0 = static_cast<uint8_t>(b0 & ~s_tap0); b1 = static_cast<uint8_t>(b1 & ~s_tap1); }
+            else if (lit && (ask == 0x14u || ask == 0x15u))
+            {
+                if (fr >= s_quietEnd)
+                {
+                    const uint32_t want = ask == 0x14u ? 0u : 1u;   // 0x14: Yes, 0x15: No
+                    const uint32_t cur = word(title + 0x68u);
+                    s_tap0 = cur == want ? 0u : (want == 0u ? 0x80u : 0x20u);   // LEFT / RIGHT
+                    s_tap1 = cur == want ? 0x40u : 0u;                          // CROSS
+                    s_tapEnd = fr + 6u; s_quietEnd = fr + 20u;
+                    static int s_said = 0;
+                    if (s_said < 12) { ++s_said; std::fprintf(stderr, "[autotitle] memory card question 0x%x, cursor %s -> %s\n", ask, cur ? "No" : "Yes", s_tap1 ? (want ? "No" : "Yes") : (want ? "RIGHT" : "LEFT")); }
+                }
+            }
+            else
+            {
+                // START+CROSS taps while the movie plays (that skips it), START on the title ("Press START"), CROSS
+                // for the New Game / Continue list and the "Save successful" box (START does nothing on those)
+                const uint64_t n = fr % 40u;
+                if (n < 6u)
+                {
+                    b0 = static_cast<uint8_t>(b0 & ~0x08u);   // START
+                    if (g_ps2FmvActive.load(std::memory_order_relaxed) != 0u) b1 = static_cast<uint8_t>(b1 & ~0x40u);   // + CROSS: skip the movie
+                }
+                else if (n >= 20u && n < 26u)
+                    b1 = static_cast<uint8_t>(b1 & ~0x40u);   // CROSS
+            }
+        }
+        // [autofight] PS2X_AUTOFIGHT=1 (tests): CROSS taps through the versus menu, character select and the fight's load
+        // (states 0x26 / 0x27 / 0x28) into a fight with the default fighters -- no window focus needed (keyboard
+        // presses sent to the window got lost whenever another program held the focus, 23.10.)
+        static const bool s_autoFight = [](){ const char *v = std::getenv("PS2X_AUTOFIGHT"); return v && v[0] == '1'; }();
+        if (s_autoFight && liveSlot == 0)
+        {
+            const uint32_t st = g_bt3StateLive.load(std::memory_order_relaxed);
+            if ((st == 0x26u || st == 0x27u || st == 0x28u) && (g_bt3FrameCount.load(std::memory_order_relaxed) % 40u) < 6u)
+                b1 = static_cast<uint8_t>(b1 & ~0x40u);   // CROSS
+        }
+        // [padscript] tests: a file padinput.txt in the working folder is a button sequence played as player 1's pad, no
+        // window focus needed -- tokens UP DOWN LEFT RIGHT X O SQ TRI START SELECT L1 R1 L2 R2 (a tap: 5 frames held,
+        // 8 released), <token>*<n> (held n frames), W<n> (n frames nothing). The file goes once read.
+        if (liveSlot == 0)
+        {
+            struct Step { uint16_t m; uint32_t n; };   // m: bit 0..7 = b0, 8..15 = b1; n: 1/60 s units (wall time:
+                                                       // under PS2X_TURBO a few game frames pass between two pad reads)
+            static std::deque<Step> s_q; static uint64_t s_lastCheck = 0; static auto s_stepEnd = std::chrono::steady_clock::time_point{}; static bool s_inStep = false;
+            const uint64_t fr = g_bt3FrameCount.load(std::memory_order_relaxed);
+            if (fr - s_lastCheck >= 15u)
+            {
+                s_lastCheck = fr;
+                if (std::FILE *f = std::fopen("padinput.txt", "rb"))
+                {
+                    static const std::pair<const char *, uint16_t> kTok[] = {
+                        { "SELECT", 0x0001 }, { "START", 0x0008 }, { "UP", 0x0010 }, { "RIGHT", 0x0020 }, { "DOWN", 0x0040 }, { "LEFT", 0x0080 },
+                        { "L2", 0x0100 }, { "R2", 0x0200 }, { "L1", 0x0400 }, { "R1", 0x0800 }, { "TRI", 0x1000 }, { "O", 0x2000 }, { "X", 0x4000 }, { "SQ", 0x8000 } };
+                    char tok[64]; size_t added = 0;
+                    while (std::fscanf(f, "%63s", tok) == 1)
+                    {
+                        std::string t(tok); uint32_t hold = 5;
+                        if (t[0] == 'W' && t.size() > 1 && std::isdigit(static_cast<unsigned char>(t[1]))) { s_q.push_back({ 0, uint32_t(std::max(1, std::atoi(t.c_str() + 1))) }); ++added; continue; }
+                        if (const size_t star = t.find('*'); star != std::string::npos) { hold = uint32_t(std::max(1, std::atoi(t.c_str() + star + 1))); t.resize(star); }
+                        for (const auto &k : kTok) if (t == k.first) { s_q.push_back({ k.second, hold }); s_q.push_back({ 0, 8 }); ++added; break; }
+                    }
+                    std::fclose(f); std::remove("padinput.txt");
+                    std::fprintf(stderr, "[padscript] %zu steps queued at frame %llu\n", added, (unsigned long long)fr);
+                }
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (s_inStep && now >= s_stepEnd) { s_q.pop_front(); s_inStep = false; }
+            if (!s_inStep && !s_q.empty()) { s_inStep = true; s_stepEnd = now + std::chrono::microseconds(16667) * s_q.front().n; }
+            if (s_inStep)
+            {
+                const uint16_t m = s_q.front().m;
+                b0 = static_cast<uint8_t>(b0 & ~(m & 0xFFu)); b1 = static_cast<uint8_t>(b1 & ~(m >> 8));
+            }
+        }
         // TEST (env PS2X_AUTOSTART): also tap START+CROSS periodically to auto-advance.
         static const bool s_autostart = [](){ const char *v = std::getenv("PS2X_AUTOSTART"); return v && v[0] && v[0] != '0'; }();
         if (s_autostart)
@@ -856,10 +1023,12 @@ extern "C" int ps2xNetServeSwapRead(unsigned long long slotId, unsigned long lon
             if (ps2xInPlayActive())
             {
                 Ps2xPadSample sm{};
-                if (ps2xInPlayLookup(static_cast<uint32_t>(g_bt3FrameCount.load(std::memory_order_relaxed)), plyr, sm))
+                const uint32_t frNow = static_cast<uint32_t>(g_bt3FrameCount.load(std::memory_order_relaxed));
+                if (ps2xInPlayLookup(frNow, plyr, sm))
                 { recB = sm.buttons; rx = sm.rx; ry = sm.ry; lx = sm.lx; ly = sm.ly; }
-                else
+                else if (frNow <= ps2xInPlayLastFrame())
                 { recB = 0xFFFFu; rx = ry = lx = ly = 0x80u; }   // neutral, never a live pad
+                // (past the recording's last frame the live pad is back: a replay that only drives the boot hands over)
                 b0 = static_cast<uint8_t>(recB & 0xFFu);
                 b1 = static_cast<uint8_t>((recB >> 8) & 0xFFu);
             }
@@ -872,6 +1041,181 @@ extern "C" int ps2xNetServeSwapRead(unsigned long long slotId, unsigned long lon
         p[3] = ry; // right stick Y
         p[4] = lx; // left stick X
         p[5] = ly; // left stick Y
+    }
+
+    // [wrapangle] FUN_0011F548: wrap the angle f12 into (-f13, f13] (result in f0 and f12) by adding / subtracting
+    // 2*f13 in a loop. An angle gone huge or infinite never finishes that loop: the game hung in a Dragon History fight
+    // (26.10., spinning at 0x11f568 with a fighter in a0). The same result in one step; an infinite angle becomes 0.
+    void bt3WrapAngle(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram; (void)runtime;
+        float x = ctx->f[12];
+        const float h = ctx->f[13];
+        {
+            static int s_big = 0;
+            if ((!std::isfinite(x) || std::fabs(x) > 1000.0f * std::fabs(h)) && s_big++ < 12)
+                std::fprintf(stderr, "[wrapangle] angle %g (range %g) from 0x%x -- the original loop would hang\n", x, h, getRegU32(ctx, 31));
+        }
+        if (!std::isfinite(x)) x = 0.0f;
+        else if (std::isfinite(h) && h > 0.0f && (x <= -h || x > h))
+        {
+            const float p = h + h;
+            x = std::fmod(x + h, p);          // (-p, p)
+            if (x <= 0.0f) x += p;           // (0, p]
+            x -= h;                           // (-h, h]
+        }
+        ctx->f[12] = x; ctx->f[0] = x;
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    // [arring] func_20B8F0(i): is fighter i out of the ring? -- its status 7, (controller[0x1085] | [0x10AD]) & 0x80,
+    // the controller being *(*(gp-0x575C)+4) + i * 0x1600 (func_1DC178). Read only by the fight's end check
+    // (sub_00217EF0), which ends the fight with reason 4 (ring-out). In the room there is no ring: the World Tournament
+    // was lost the moment a fighter touched the desk (26.10.: the arena's ring is a ground material the room's surfaces
+    // lack, and one more site sets status 7 from a contact record when the fighters are placed). So while the room
+    // replaces the arena the answer is "in the ring"; KO and time decide, as in every other arena. Otherwise the
+    // original test, unchanged.
+    void bt3RingOut(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const auto word = [rdram](uint32_t a) { uint32_t v; std::memcpy(&v, rdram + (a & PS2_RAM_MASK), 4); return v; };
+        const uint32_t i = getRegU32(ctx, 4);
+        const uint32_t list = word(0x304270u - 0x575Cu) & 0x1FFFFFFFu;   // *(gp-0x575C): the fighter list
+        const uint32_t base = list ? word(list + 4u) & 0x1FFFFFFFu : 0u;
+        bool out = false;
+        if (base && base + (i + 1u) * 0x1600u <= PS2_RAM_NATIVE_SIZE)
+        {
+            const uint32_t obj = base + i * 0x1600u;
+            out = ((rdram[obj + 0x1085u] | rdram[obj + 0x10ADu]) & 0x80u) != 0u;
+        }
+        if (out && arRoomReplacesArena())
+        {
+            static int s_n = 0;
+            if (s_n++ < 8) std::fprintf(stderr, "[arring] fighter %u would be out of the ring -- there is none in the room\n", i);
+            out = false;
+        }
+        setReturnU32(ctx, out ? 1u : 0u);
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    // [arcrash] a fighter knocked into the room: func_1B15B8(fighter object) is the game's rock check of the body (it
+    // runs after func_1B21A8 cleared last frame's marks, before the fighter's update reads them). After it, a crash
+    // noted by constrainFighters() (ar_room_collision.cpp) gets the mark a small rock gives: 0x40 (touched) | 0x80 (its
+    // size: 200 extra damage while knocked, sub_1CD558) in *(object+0x1660)+0x18020. The object's fighter number
+    // is *(object+0x10). Nothing of the game's is changed: the mark is its own, the damage its own code.
+    PS2Runtime::RecompiledFunction g_orig1b15b8 = nullptr;
+    bool bt3CrashProbeOn();
+    void bt3WallCrash(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)   // func_1B15B8
+    {
+        const uint32_t obj = getRegU32(ctx, 4) & 0x1FFFFFFFu;
+        if (g_orig1b15b8) g_orig1b15b8(rdram, ctx, runtime);
+        if (obj < 0x100000u || obj + 0x1664u > PS2_RAM_NATIVE_SIZE) return;
+        const auto word = [rdram](uint32_t a) { uint32_t v; std::memcpy(&v, rdram + (a & PS2_RAM_MASK), 4); return v; };
+        const uint32_t i = word(obj + 0x10u);   // the fighter's number (0, 1, ...: measured 27.10.)
+        if (i >= 8u || !arTakeWallCrash(i)) return;
+        const uint32_t marks = (word(obj + 0x1660u) & 0x1FFFFFFFu) + 0x18020u;
+        if (marks < 0x100000u || marks + 4u > PS2_RAM_NATIVE_SIZE) return;
+        const uint32_t v = word(marks) | 0x40u | 0x80u;
+        std::memcpy(rdram + marks, &v, 4);
+        static int s_n = 0;
+        if (s_n++ < 40) std::fprintf(stderr, "[arcrash] fighter %u: the small rock's mark set (0x%x at 0x%x) -- the game takes the extra damage\n", i, v, marks);
+    }
+
+    // [arcrash] PS2X_AR_CRASHPROBE=1: what the game does when a fighter hits a rock. func_1B24B8(fighter, object,
+    // vec) is where both rock checks (func_1B15B8, func_1B1F58) end; logged with the fighter's position, then both
+    // fighters' bodies (controller + 0x10) for 45 frames, to see whether the fighter bounces, stops or flies through.
+    PS2Runtime::RecompiledFunction g_orig1b24b8 = nullptr, g_orig1c2098 = nullptr;
+    std::atomic<int> g_crashTrace{ 0 };
+    std::atomic<uint64_t> g_crashFrame{ 0 };
+    bool bt3CrashProbeOn() { static const bool on = [] { const char *e = std::getenv("PS2X_AR_CRASHPROBE"); return e && e[0] == '1'; }(); return on; }
+    void bt3CrashFighters(uint8_t *rdram, const char *tag)
+    {
+        const auto word = [rdram](uint32_t a) { uint32_t v; std::memcpy(&v, rdram + (a & PS2_RAM_MASK), 4); return v; };
+        const uint32_t list = word(0x304270u - 0x575Cu) & 0x1FFFFFFFu;
+        const uint32_t cnt = list ? word(list) : 0u, base = list ? word(list + 4u) & 0x1FFFFFFFu : 0u;
+        char buf[384]; int n = std::snprintf(buf, sizeof buf, "[arcrash] %s f%llu", tag, (unsigned long long)g_bt3FrameCount.load());
+        for (uint32_t i = 0; base && i < cnt && i < 2u && n < 280; ++i)
+        {
+            const uint32_t c = base + i * 0x1600u;
+            float p[3]; std::memcpy(p, rdram + c + 0x10u, 12);
+            const uint8_t st = rdram[c + 0x1085u + 1u] | rdram[c + 0x10ADu + 1u];   // status bits 8..15 (0xA, 0xF)
+            n += std::snprintf(buf + n, sizeof buf - n, " | %u (%.1f %.1f %.1f) hp %u knocked %u ground %u", i, p[0], p[1], p[2],
+                               word(c + 0x9e4u), (st >> 2) & 1u, (st >> 7) & 1u);
+        }
+        std::fprintf(stderr, "%s\n", buf);
+    }
+    float g_crashHist[16][2][3]; uint64_t g_crashHistF[16]; uint32_t g_crashHistN = 0;   // last 16 frames' positions
+    void bt3CrashProbeFrame(uint8_t *rdram)
+    {
+        if (!bt3CrashProbeOn()) return;
+        if (g_crashTrace.load() > 0) { g_crashTrace.fetch_sub(1); bt3CrashFighters(rdram, "after"); }
+        const auto word = [rdram](uint32_t a) { uint32_t v; std::memcpy(&v, rdram + (a & PS2_RAM_MASK), 4); return v; };
+        const uint32_t list = word(0x304270u - 0x575Cu) & 0x1FFFFFFFu, base = list ? word(list + 4u) & 0x1FFFFFFFu : 0u;
+        if (!base || base + 2u * 0x1600u > PS2_RAM_NATIVE_SIZE) return;
+        {   // the impact-event queue (func_1D9B78): *(gp-0x575C) + 0xA0, 32 bytes each, count at +0x120 -- logged on change
+            static uint8_t s_last[4 * 32 + 4]; static int s_lines = 0;
+            uint8_t cur[4 * 32 + 4] = {};
+            const uint32_t qc = word(list + 0x120u);
+            std::memcpy(cur, &qc, 4);
+            if (qc <= 4u) std::memcpy(cur + 4, rdram + list + 0xA0u, qc * 32u);
+            if (std::memcmp(cur, s_last, sizeof cur) != 0 && s_lines < 600)
+            {
+                std::memcpy(s_last, cur, sizeof cur); ++s_lines;
+                char b[512]; int m = std::snprintf(b, sizeof b, "[arcrash] events f%llu: %u", (unsigned long long)g_bt3FrameCount.load(), qc);
+                for (uint32_t e = 0; e < qc && e < 4u && m < 440; ++e)
+                {
+                    const uint32_t a = list + 0xA0u + e * 32u; float f[6]; std::memcpy(f, rdram + a, 24);
+                    m += std::snprintf(b + m, sizeof b - m, " | kind %u src %d %u at (%.0f %.0f %.0f) %.1f %.1f", word(a + 0x18u), int(int8_t(rdram[a + 0x1Cu])), rdram[a + 0x1Du], f[0], f[1], f[2], f[4], f[5]);
+                }
+                std::fprintf(stderr, "%s\n", b);
+            }
+        }
+        const uint32_t k = g_crashHistN++ % 16u;
+        for (uint32_t i = 0; i < 2u; ++i) std::memcpy(g_crashHist[k][i], rdram + base + i * 0x1600u + 0x10u, 12);
+        g_crashHistF[k] = g_bt3FrameCount.load();
+    }
+    void bt3CrashHistory()
+    {
+        for (uint32_t j = 0; j < 16u && j < g_crashHistN; ++j)
+        {
+            const uint32_t k = (g_crashHistN - std::min<uint32_t>(16u, g_crashHistN) + j) % 16u;
+            std::fprintf(stderr, "[arcrash] before f%llu | 0 (%.1f %.1f %.1f) | 1 (%.1f %.1f %.1f)\n", (unsigned long long)g_crashHistF[k],
+                         g_crashHist[k][0][0], g_crashHist[k][0][1], g_crashHist[k][0][2], g_crashHist[k][1][0], g_crashHist[k][1][1], g_crashHist[k][1][2]);
+        }
+    }
+    void bt3RockBreak(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)   // func_1B24B8
+    {
+        const uint32_t a0 = getRegU32(ctx, 4) & 0x1FFFFFFFu, a1 = getRegU32(ctx, 5), a2 = getRegU32(ctx, 6) & 0x1FFFFFFFu;
+        float p[3] = {}, v[4] = {};
+        if (a0 + 0x960u <= PS2_RAM_NATIVE_SIZE) std::memcpy(p, rdram + a0 + 0x950u, 12);
+        if (a2 && a2 + 16u <= PS2_RAM_NATIVE_SIZE) std::memcpy(v, rdram + a2, 16);
+        std::fprintf(stderr, "[arcrash] rock break: fighter obj 0x%x at (%.1f %.1f %.1f), object %d, vec (%.2f %.2f %.2f %.2f), ra 0x%x\n",
+                     a0, p[0], p[1], p[2], int(a1), v[0], v[1], v[2], v[3], getRegU32(ctx, 31));
+        if (g_crashTrace.load() <= 0) bt3CrashHistory();   // the approach, once per hit sequence
+        bt3CrashFighters(rdram, "at");
+        g_crashTrace.store(45); g_crashFrame.store(g_bt3FrameCount.load());
+        if (g_orig1b24b8) g_orig1b24b8(rdram, ctx, runtime);
+    }
+    void bt3CrashState(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)   // func_1C2098: logs when it starts running
+    {
+        static std::atomic<uint64_t> s_last[2]{ {0}, {0} };
+        const uint32_t ctrl = getRegU32(ctx, 4) & 0x1FFFFFFFu;
+        const auto word = [rdram](uint32_t a) { uint32_t v; std::memcpy(&v, rdram + (a & PS2_RAM_MASK), 4); return v; };
+        const uint32_t list = word(0x304270u - 0x575Cu) & 0x1FFFFFFFu, base = list ? word(list + 4u) & 0x1FFFFFFFu : 0u;
+        const uint32_t i = (base && ctrl >= base) ? (ctrl - base) / 0x1600u : 9u;
+        const uint64_t f = g_bt3FrameCount.load();
+        if (i < 2u && f > s_last[i].load() + 3u) { char t[48]; std::snprintf(t, sizeof t, "state 1C2098 begins for %u", i); bt3CrashFighters(rdram, t); }
+        if (i < 2u) s_last[i].store(f);
+        if (g_orig1c2098) g_orig1c2098(rdram, ctx, runtime);
+    }
+    PS2Runtime::RecompiledFunction g_orig1ce630 = nullptr;
+    void bt3CrashDamage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)   // func_1CE630(ctrl, amount, ?): damage
+    {
+        const uint32_t ra = getRegU32(ctx, 31);
+        if (g_crashTrace.load() > 0 || (ra >= 0x1cd558u && ra < 0x1cd800u))
+            std::fprintf(stderr, "[arcrash] damage %d to ctrl 0x%x (a2 %d) from ra 0x%x f%llu\n", int(getRegU32(ctx, 5)),
+                         getRegU32(ctx, 4) & 0x1FFFFFFFu, int(getRegU32(ctx, 6)), ra, (unsigned long long)g_bt3FrameCount.load());
+        if (g_orig1ce630) g_orig1ce630(rdram, ctx, runtime);
     }
 
     void bt3PadConnect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // FUN_00295160
@@ -1690,7 +2034,11 @@ extern "C" int ps2xNetServeSwapRead(unsigned long long slotId, unsigned long lon
             {
                 const bool audible = ps2xFrameStepOn() ? (sndListBytes(rdram, sink, kSinkList1) != 0u)   // [rollback] guest queue, not device
                                                        : (runtime->audioBackend().streamProgress(it->second.streamId).pending > 0u);
-                if (audible)
+                // ... except the music pair (streams 0 + 1): a START there is a new track, and the console drops the old
+                // one's tail. Skipping it on one side only (its tail still pending, the other side's drained) left the
+                // pair half reset -- the right ring flushed, the left still full of the movie -- and the title music
+                // never started (12.11., 1 of 5 AR boots).
+                if (audible && it->second.streamId > 1u)
                     return; // still audible: this is a retrigger, not a fresh stream
             }
         }
@@ -3607,7 +3955,8 @@ namespace
     struct Bt3DevDone { std::atomic<uint32_t> dev{0u}; std::atomic<uint32_t> reported{1u};
                         std::atomic<uint32_t> stream{0u}; std::atomic<uint32_t> idleWait{0u};
                         std::atomic<uint32_t> activeReq{0u};   // [cdedge2] pending request ([stream+8]) the device was seen busy/done for
-                        std::atomic<uint32_t> pendSeen{0u}; std::atomic<uint64_t> pendSerial{0u}; std::atomic<uint32_t> busyPolls{0u}; };   // [cdedge3] the pending request last registered, the read serial when it appeared, polls answered BUSY for it
+                        std::atomic<uint32_t> pendSeen{0u}; std::atomic<uint64_t> pendSerial{0u}; std::atomic<uint32_t> busyPolls{0u};   // [cdedge3] the pending request last registered, the read serial when it appeared, polls answered BUSY for it
+                        std::atomic<uint32_t> startPending{0u}; std::atomic<int64_t> startNs{0}; };   // [cdstart] a read start entered, its arm not yet done
     static Bt3DevDone s_bt3DevSlots[8];
     Bt3DevDone *bt3DevSlotAt(int i) { return &s_bt3DevSlots[(i < 0 || i >= 8) ? 0 : i]; }   // [statesync]
     inline Bt3DevDone *bt3DevSlot(uint32_t dev)
@@ -3626,6 +3975,40 @@ namespace
             }
         }
         return nullptr;
+    }
+
+    // [cdstart] The CRI read start (sub_26ABB0) marks its stream "reading" (state 2) and only a few calls later arms the
+    // device (func_270EC8: device state 2). On the PS2 nothing runs in between: the start holds the CRI server lock and
+    // its raised priority. Here the dispatch pump can run the CD server tick on the same thread in that gap, and the
+    // ADXF server step then polls a stream that is reading from a device that has not been armed yet. The edge guard
+    // answered BUSY for at most 240 polls (the release build without the request identity at once) and then "done": the
+    // loader took the previous sector's bytes for the next one, the AFS table of contents landed one slot off from there
+    // and its last sector was never read -- no music, and the story's FAILED screen waited forever (15.11.: every stalled
+    // boot had exactly one read start with the same sectors-read count as the one before it, a healthy boot none; the
+    // event trace showed the arm coming only after the false "done"). Now a device whose read start is still being set
+    // up answers BUSY until it is armed (5 s at most, said in the log).
+    static PS2Runtime::RecompiledFunction g_origAdxfReadStart = nullptr, g_origDevArm = nullptr;
+    static int64_t bt3NowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    static void bt3AdxfReadStart(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        uint32_t dev = 0u; std::memcpy(&dev, rdram + ((getRegU32(ctx, 4) + 4u) & PS2_RAM_MASK), 4);
+        if (dev) if (Bt3DevDone *ds = bt3DevSlot(dev)) { ds->startNs.store(bt3NowNs(), std::memory_order_relaxed); ds->startPending.store(1u, std::memory_order_release); }
+        g_origAdxfReadStart(rdram, ctx, runtime);
+    }
+    static void bt3DevArm(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t dev = getRegU32(ctx, 4);
+        g_origDevArm(rdram, ctx, runtime);
+        if (Bt3DevDone *ds = bt3DevSlot(dev)) ds->startPending.store(0u, std::memory_order_release);
+    }
+    static bool bt3DevStarting(Bt3DevDone *ds)
+    {
+        if (!ds || ds->startPending.load(std::memory_order_acquire) == 0u) return false;
+        if (bt3NowNs() - ds->startNs.load(std::memory_order_relaxed) < 5000000000LL) return true;
+        static std::atomic<int> s_said{0};
+        if (s_said.fetch_add(1) < 4) std::fprintf(stderr, "[cdstart] a read start was not armed within 5 s -- the old guard decides again\n");
+        ds->startPending.store(0u, std::memory_order_relaxed);
+        return false;
     }
 
     // [statesync] The slots are host-side latches that decide which device read-state the game sees
@@ -3712,7 +4095,16 @@ namespace
                         std::fprintf(stderr, "%s\n", line);
                     }
                 }
-                if (waiting && s_edgeFix && s_edge3 && !started && ds->busyPolls.fetch_add(1u) < 240u)
+                const bool starting = waiting && s_edgeFix && bt3DevStarting(ds);   // [cdstart]
+                if (starting)
+                {
+                    state = 2u;
+                    static std::atomic<uint32_t> s_bs{0};
+                    const uint32_t k = s_bs.fetch_add(1u);
+                    if (k < 4u || (k % 1000u) == 0u)
+                        std::fprintf(stderr, "[cdstart] #%u dev=0x%x polled while its read start is still being set up (stream 0x%x); BUSY until it is armed\n", k, handle, stream);
+                }
+                else if (waiting && s_edgeFix && s_edge3 && !started && ds->busyPolls.fetch_add(1u) < 240u)
                 {
                     state = 2u;
                     static std::atomic<uint32_t> s_b3{0};
@@ -4847,7 +5239,7 @@ namespace
         // backstop for any other cyclic path.
         {
             const uint32_t base = getRegU32(ctx, 4);
-            if (base < 0x1200000u || base >= 0x2000000u)
+            if ((base < 0x1200000u || base >= 0x2000000u) && !arRoomOwns(base))   // [arroom] the AR room meshes live in the extra RAM
             {
                 static std::atomic<uint32_t> s_sk{0};
                 if (s_sk.fetch_add(1) < 8)
@@ -5765,6 +6157,19 @@ namespace
                 const char *path = c ? c + 1 : "ramdump.bin";
                 if (FILE *f = std::fopen(path, "wb")) { std::fwrite(rdram, 1, 32u * 1024u * 1024u, f); if (const uint8_t *spr = ps2GetScratchpadHostPtr()) std::fwrite(spr, 1, 16384, f); std::fclose(f); std::fprintf(stderr, "[ramdump] frame %llu -> %s (+16 KB scratchpad)\n", (unsigned long long)g_bt3FrameCount.load(), path); }
             }
+            // on request (tests): a file ramdump.req in the working folder -> ramdump-<n>.bin (32 MB EE RAM), the file goes
+            static uint64_t s_lastCheck = 0; static int s_n = 0;
+            const uint64_t fr = g_bt3FrameCount.load(std::memory_order_relaxed);
+            if (rdram && fr - s_lastCheck >= 20u)
+            {
+                s_lastCheck = fr;
+                if (std::FILE *rq = std::fopen("ramdump.req", "rb"))
+                {
+                    std::fclose(rq); std::remove("ramdump.req");
+                    char p[64]; std::snprintf(p, sizeof(p), "ramdump-%d.bin", s_n++);
+                    if (FILE *f = std::fopen(p, "wb")) { std::fwrite(rdram, 1, 32u * 1024u * 1024u, f); std::fclose(f); std::fprintf(stderr, "[ramdump] on request: frame %llu -> %s\n", (unsigned long long)fr, p); }
+                }
+            }
         }
         if (s_addrs.empty() || !rdram) return;
         static std::vector<uint32_t> s_prev(s_addrs.size(), 0xdeadbeefu);
@@ -5924,6 +6329,67 @@ namespace
         std::fprintf(stderr, "[netjump] menuGoto(0x%02x): menuObj=0x%x stateObj=0x%x, func_10D878 ran %u steps\n",
                      targetState, menuObj, stateObj, steps);
         return true;
+    }
+
+    // [afstoc] watchdog: an AFS table of contents that stops being read part-way (PZS3US2 at 254 of 255 sectors, 12.11.,
+    // AR boots where the Link session was rebuilt while it was read) leaves the music entries unread -- no music for the
+    // whole run, and the story waited on its music. Nothing resumes it, so the game restarts itself after 20 s without a
+    // sector, the way a lost headset session does (ar-restart.flag: ar\start-ar.ps1 starts it again and shows the
+    // reason). Only when that script is there to start it again (AETHER_AR_LAUNCHER); elsewhere it is only said.
+    static void bt3AfsTocWatchdog()
+    {
+        static bool s_fired = false, s_menuSeen = false;
+        if (s_fired || s_menuSeen) return;
+        if (g_bt3StateLive.load(std::memory_order_relaxed) == 0x04u) { s_menuSeen = true; return; }   // (the boot's tables: never once the game is under way)
+        const double stall = ps2xAfsTocStallSec();
+        if (stall < 20.0) return;
+        s_fired = true;
+        const char *launcher = std::getenv("AETHER_AR_LAUNCHER");
+        std::fprintf(stderr, "[afstoc] the table of contents being read has had no sector for %.0f s -- %s\n", stall, launcher && launcher[0] ? "restarting the game" : "no music in this run (no launcher to restart it)");
+        std::fflush(stderr);
+        if (!(launcher && launcher[0])) return;
+        if (const char *xd = ps2xExeDirC())
+        {
+            const std::string flag = std::string(xd) + "/ar-restart.flag";
+            if (FILE *fp = std::fopen(flag.c_str(), "w")) { std::fputs("The game's music did not load -- starting the game again.", fp); std::fclose(fp); }
+        }
+        std::_Exit(42);
+    }
+
+    // [turbo] PS2X_TURBO=<n>: the boot (logos, opening movie, title) runs at n x real time -- the vblank worker
+    // delivers n ticks per period (Interrupt.cpp) -- until the main menu (0x04) is up, then real time. A
+    // recorded boot input (PS2X_INPLAY) is keyed on game frames, so it drives the title the same way.
+    static void bt3TurboFrame()
+    {
+        static const int s_factor = [](){ const char *v = std::getenv("PS2X_TURBO"); const int n = v && v[0] ? std::atoi(v) : 0; return n < 1 ? 1 : (n > 16 ? 16 : n); }();
+        if (s_factor <= 1) return;
+        static bool s_done = false;
+        if (s_done) return;
+        const uint64_t fr = g_bt3FrameCount.load(std::memory_order_relaxed);
+        const uint32_t st = g_bt3StateLive.load(std::memory_order_relaxed);
+        // ... and only until the first stream (the opening movie's demux, or music): a stream that began at n x broke
+        // the game's music streaming for the rest of the run -- later tracks came on the left channel only or not at
+        // all, and the first Dragon History chapter card then waited forever on its music (2 of 3 story runs hung
+        // there, 26.10.; ending turbo at the movie's first PICTURE was not enough: its audio starts before that, 1 of
+        // 3 still hung). The logos before it are where the time goes anyway.
+        const bool stream = g_ps2xStreamStarted.load(std::memory_order_relaxed);
+        if (st == 0x04u || fr > 12000u || stream)
+        {
+            s_done = true; g_ps2xVblankTurbo.store(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "[turbo] off at frame %llu (state 0x%02x%s): real time from here\n", (unsigned long long)fr, st, stream ? ", the first stream" : "");
+        }
+        else
+        {   // [afstoc] real time while an AFS table of contents is being read: with the turbo on it, PZS3US2's table
+            // stopped part-way in 5 of 13 AR boots (12.11.; with this, 0 of 13) -- the music entries stayed unread, and
+            // the watchdog below has to restart the game. It is read in the first seconds; the turbo resumes after.
+            const int want = g_ps2xAfsTocBusy.load(std::memory_order_relaxed) ? 1 : s_factor;
+            if (g_ps2xVblankTurbo.load(std::memory_order_relaxed) != want)
+            {
+                g_ps2xVblankTurbo.store(want, std::memory_order_relaxed);
+                if (want > 1) std::fprintf(stderr, "[turbo] %dx through the boot (until the main menu)\n", want);
+                else std::fprintf(stderr, "[turbo] real time while an AFS table of contents is read\n");
+            }
+        }
     }
 
     // [menujump] PS2X_MENU_JUMP=<state>: hold the host combo (keyboard P+L, or both mouse buttons held)
@@ -6801,6 +7267,9 @@ namespace
         bt3DumpKey(rdram);           // [dumpkey]
         if (bt3StateLogOn()) bt3StateLogFrame(rdram);   // [statelog] one line per screen change
         bt3NetJumpCharSelect(rdram, ctx, runtime); // [netjump]
+        bt3TurboFrame();                           // [turbo] PS2X_TURBO=<n>: fast boot until the main menu
+        bt3AfsTocWatchdog();                       // [afstoc] a table of contents that stopped being read: restart
+        bt3CrashProbeFrame(rdram);                 // [arcrash] PS2X_AR_CRASHPROBE=1
         bt3MenuJumpFrame(rdram, ctx, runtime);     // [menujump] PS2X_MENU_JUMP + P+L / LMB+RMB combo
         ps2x_dueldump::tick(rdram, runtime);   // [dueldump] PS2X_DUELDUMP=1
         ps2x_dueldump::tickSettings(rdram);    // [duelsettings] PS2X_DUELSETTINGS=1
@@ -6819,6 +7288,8 @@ namespace
         ps2xNotifyPollDropBox(ps2xDropBoxDir(), rdram);
         ps2DetHashFrame(rdram, ctx->vu0_r);   // [dethash]
         if (g_ps2StepCensus.load(std::memory_order_relaxed)) ps2StepCensusFrame(ctx);   // [stepcensus]
+        ps2ReadWatchFrame();   // [readwatch]
+        arRoomCollisionFrame(rdram);   // [arroom] the arena collides as the real room (PS2X_AR_SCAN)
         ps2HalfStepFrame(ctx);        // [halfstep] (no-op unless configured; raises the macro switch on fight frames only)
         {   // [findclock] PS2X_FINDCLOCK=<start value>: when the fight gate opens, remember every 32-bit slot holding a value
             // within 12 of the start value (int, or float), and 300 render frames (5 s at 60) later print the ones that
@@ -7707,9 +8178,11 @@ namespace
         if (const char *sc = std::getenv("PS2X_STEPCENSUS"); sc && sc[0]) ps2StepCensusEnable(sc);   // [stepcensus]
         if (const char *aw = std::getenv("PS2X_ADDRWATCH"); aw && aw[0]) ps2AddrWatchEnable(aw);   // [addrwatch]
         if (const char *st = std::getenv("PS2X_STORETRACE"); st && st[0]) ps2StoreTraceEnable(st);   // [storetrace]
+        if (const char *rw = std::getenv("PS2X_READWATCH"); rw && rw[0]) ps2ReadWatchEnable(rw);     // [readwatch]
         if (const char *hs = std::getenv("PS2X_HALFSTEP"); hs && hs[0]) ps2HalfStepEnable(hs);        // [halfstep]
         if (true)
         {   // [vstep] [logicrate] [fps60] hooks are always installed so the overlay toggle needs no restart
+            arRoomInstallHooks(runtime);   // [arroom] PS2X_AR_TRACE
             g_orig102060 = runtime.lookupFunction(0x00102060u);
             if (g_orig102060) runtime.replaceFunction(0x00102060u, &bt3VStep);
             g_orig115950 = runtime.lookupFunction(0x00115950u);
@@ -8134,6 +8607,16 @@ namespace
         // mcRoot below in configureIoPathsFromElf) or the launcher's saves
         // would never be found.
         ps2_stubs::padConfigInit(runtime.getIoPaths().elfDirectory.parent_path().string());
+        runtime.replaceFunction(0x0011F548u, &bt3WrapAngle);   // [wrapangle] no endless loop on a huge angle
+        runtime.replaceFunction(0x0020B8F0u, &bt3RingOut);     // [arring] no ring-out while the room is the arena
+        g_orig1b15b8 = runtime.lookupFunction(0x001B15B8u);    // [arcrash] knocked into the room = a small rock's crash
+        if (g_orig1b15b8) runtime.replaceFunction(0x001B15B8u, &bt3WallCrash);
+        if (bt3CrashProbeOn())
+        {   // [arcrash] probe only
+            g_orig1b24b8 = runtime.lookupFunction(0x001B24B8u); if (g_orig1b24b8) runtime.replaceFunction(0x001B24B8u, &bt3RockBreak);
+            g_orig1c2098 = runtime.lookupFunction(0x001C2098u); if (g_orig1c2098) runtime.replaceFunction(0x001C2098u, &bt3CrashState);
+            g_orig1ce630 = runtime.lookupFunction(0x001CE630u); if (g_orig1ce630) runtime.replaceFunction(0x001CE630u, &bt3CrashDamage);
+        }
         runtime.replaceFunction(0x00295160u, &bt3PadConnect);
         runtime.replaceFunction(0x00296160u, &bt3PadStatus);
         runtime.replaceFunction(0x00296090u, &bt3PadRead);
@@ -8217,6 +8700,14 @@ namespace
     // rather than to the hook's timing.
     void applyBt3CdStateEdge(PS2Runtime &runtime)
     {
+        // [cdstart] the read start and the arm, so the guard knows a device that is still being set up
+        g_origAdxfReadStart = runtime.lookupFunction(0x0026abb0u);
+        g_origDevArm = runtime.lookupFunction(0x00270ec8u);
+        if (g_origAdxfReadStart && g_origDevArm)
+        {
+            const bool a = runtime.replaceFunction(0x0026abb0u, &bt3AdxfReadStart), b = runtime.replaceFunction(0x00270ec8u, &bt3DevArm);
+            std::fprintf(stderr, "[cdstart] read start %d, arm %d: a device still being set up answers BUSY\n", (int)a, (int)b);
+        }
         g_orig270dd0 = runtime.lookupFunction(0x00270dd0u);
         if (g_orig270dd0 && runtime.replaceFunction(0x00270dd0u, &bt3CdStateEdge))
             std::cerr << "[game_overrides] BT3: CD read-state completion edge guard on func_270DD0"

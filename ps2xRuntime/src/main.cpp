@@ -22,6 +22,7 @@ extern "C" void ps2xWinHostInfo();             // ps2_win_timer.cpp: [host] cpu 
 #include <cstdio>
 #include <chrono>
 #include <vector>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <filesystem>
@@ -553,6 +554,9 @@ extern "C" const char *ps2xExeDirC()
     static const std::string s_dir = getExecutableDirectory().string();
     return s_dir.c_str();
 }
+#if defined(PS2X_HAVE_ARXR)
+extern "C" void ps2xArXrShutdown();   // [arxr] ar_xr.cpp
+#endif
 int main(int argc, char *argv[])
 {
     // [boot] process/main start: the runtime logs start -> first frame on its first present.
@@ -571,6 +575,32 @@ int main(int argc, char *argv[])
     std::signal(SIGTERM, ps2xGsRecordOnSignal);
     setupTerminateLogger();
     ps2xFiberSelfTest();   // [fibers] PS2X_FIBERTEST=1: prove the primitive on this toolchain
+
+    // [arenv] <exeDir>/savedata/ar.env: KEY=VALUE lines written by DragonBallAR/start-ar.ps1 -- the headset's Link
+    // library launches the bare exe, and with this it comes up the same way (AR, the scan, the fast boot). Nothing
+    // that is already in the environment is overwritten. PS2X_ELF there stands in for the missing argv[1].
+    static std::string s_arElf;
+    {
+        std::ifstream envf(std::string(ps2xExeDirC()) + "/savedata/ar.env");
+        std::string line; int n = 0;
+        while (envf && std::getline(envf, line))
+        {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+            const size_t eq = line.find('=');
+            if (line.empty() || line[0] == '#' || eq == std::string::npos) continue;
+            const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+            if (k == "PS2X_ELF") { s_arElf = v; continue; }
+            if (!std::getenv(k.c_str())) { setenv(k.c_str(), v.c_str(), 1); ++n; }
+        }
+        if (n) std::fprintf(stderr, "[arenv] %d settings from savedata/ar.env\n", n);
+    }
+    static char *s_arArgv[2];
+    if (argc < 2 && !s_arElf.empty())
+    {
+        s_arArgv[0] = argv[0]; s_arArgv[1] = s_arElf.data();
+        argv = s_arArgv; argc = 2;
+        std::fprintf(stderr, "[arenv] booting %s (from ar.env)\n", s_arElf.c_str());
+    }
 
     // ---- BT3 defaults ----------------------------------------------------------
     // The validated playing configuration (GPU path + outline/ink chain + graded DoF
@@ -801,6 +831,9 @@ int main(int argc, char *argv[])
 
 #ifdef _DEBUG
         ps2_log::print_saved_location();
+#endif
+#if defined(PS2X_HAVE_ARXR)
+        ps2xArXrShutdown();   // [arxr] end the headset session first: std::_Exit skips atexit
 #endif
         std::cout.flush();
         std::cerr.flush();

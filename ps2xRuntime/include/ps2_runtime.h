@@ -251,6 +251,18 @@ extern std::atomic<uint32_t> g_bt3DrawMethod;
 void ps2ValueWatchReport(uint32_t guestAddr, uint32_t size, uint64_t valueLo,
                          const char *op, const R5900Context *ctx);
 
+// [readwatch] PS2X_READWATCH=<lo>:<hi>[,<lo>:<hi>..] (hex, up to 4 ranges): which guest code LOADS from those ranges
+// (pc of the last branch + $ra, per range, counted; summary every 300 frames). One relaxed load per guest load when off.
+extern std::atomic<uint32_t> g_ps2ReadWatchOn;
+void ps2ReadWatchHit(uint32_t guestAddr, uint32_t size, const R5900Context *ctx);
+void ps2ReadWatchEnable(const char *spec);
+void ps2ReadWatchFrame();
+inline void ps2TraceGuestRead(uint32_t guestAddr, uint32_t size, const R5900Context *ctx)
+{
+    if (g_ps2ReadWatchOn.load(std::memory_order_relaxed) == 0u) return;
+    ps2ReadWatchHit(guestAddr, size, ctx);
+}
+
 // [stepcensus] per-store-site census (see ps2_stepcensus.cpp); zero cost when off.
 extern Ps2ArmedAtomic<int> g_ps2StepCensus;
 void ps2StepCensusStore(uint8_t *rdram, uint32_t guestAddr, uint32_t size, uint64_t valueLo, uint64_t valueHi, const R5900Context *ctx);

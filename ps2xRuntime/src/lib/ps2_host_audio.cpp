@@ -6,6 +6,7 @@
 #endif
 
 #include <algorithm>
+#include <string>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -187,7 +188,21 @@ namespace ps2x_audio
                     if (n >= 64 && n <= 8192) want.samples = static_cast<Uint16>(n);
                 }
                 want.callback = callback;
-                s_dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+                // [arxr] PS2X_AUDIO_DEVICE=<part of the name>: play on that output (the headset over Link is
+                // "Headphones (Oculus Virtual Audio Device)"; the Windows default stayed the PC's speakers, so the
+                // game was silent in the headset, 22.10.). Not found: the default, loudly.
+                const char *devName = nullptr; std::string devPick;
+                if (const char *want_ = std::getenv("PS2X_AUDIO_DEVICE"); want_ && want_[0])
+                {
+                    const int n = SDL_GetNumAudioDevices(0);
+                    for (int i = 0; i < n && devPick.empty(); ++i)
+                        if (const char *nm = SDL_GetAudioDeviceName(i, 0)) { std::string s(nm); std::string a(want_);
+                            std::transform(s.begin(), s.end(), s.begin(), ::tolower); std::transform(a.begin(), a.end(), a.begin(), ::tolower);
+                            if (s.find(a) != std::string::npos) devPick = nm; }
+                    if (!devPick.empty()) { devName = devPick.c_str(); std::fprintf(stderr, "[hostaudio] output: %s\n", devName); }
+                    else { std::fprintf(stderr, "[hostaudio] no audio output matching '%s' (%d devices):", want_, n); for (int i = 0; i < n; ++i) std::fprintf(stderr, " [%s]", SDL_GetAudioDeviceName(i, 0)); std::fprintf(stderr, " -- using the default\n"); }
+                }
+                s_dev = SDL_OpenAudioDevice(devName, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
                 if (s_dev == 0)
                 {
                     std::fprintf(stderr, "[hostaudio] SDL_OpenAudioDevice failed: %s -- falling back to raylib\n",

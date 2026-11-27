@@ -92,9 +92,9 @@ namespace
             ImGui::PushStyleColor(ImGuiCol_SeparatorActive,     gold());
             ImGui::PushStyleColor(ImGuiCol_Tab,                 dbz(0.04f, 0.06f, 0.08f, 0.0f));
             ImGui::PushStyleColor(ImGuiCol_TabHovered,          accent(0.20f));
-            ImGui::PushStyleColor(ImGuiCol_TabActive,           accent(0.14f));
-            ImGui::PushStyleColor(ImGuiCol_TabUnfocused,        dbz(0.04f, 0.06f, 0.08f, 0.0f));
-            ImGui::PushStyleColor(ImGuiCol_TabUnfocusedActive,  accent(0.10f));
+            ImGui::PushStyleColor(ImGuiCol_TabSelected,          accent(0.14f));
+            ImGui::PushStyleColor(ImGuiCol_TabDimmed,          dbz(0.04f, 0.06f, 0.08f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_TabDimmedSelected,  accent(0.10f));
             ImGui::PushStyleColor(ImGuiCol_TableHeaderBg,       dbz(0.08f, 0.10f, 0.12f));
             ImGui::PushStyleColor(ImGuiCol_TableRowBg,          dbz(0.05f, 0.07f, 0.09f, 0.50f));
             ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt,       dbz(1.00f, 0.62f, 0.10f, 0.04f));

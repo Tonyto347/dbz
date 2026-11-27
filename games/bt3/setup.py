@@ -1018,6 +1018,7 @@ def _deps_for_platform(info: PlatformInfo) -> list[Dep]:
                          "--add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 "
                          "--add Microsoft.VisualStudio.Component.VC.Llvm.Clang "
                          "--add Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset "
+                         "--add Microsoft.VisualStudio.Component.VC.CMake.Project "   # CMake + Ninja inside VS (on PATH via vcvars)
                          "--add Microsoft.VisualStudio.Component.Windows11SDK.22621")
         return [
             Dep("Visual Studio Build Tools + ClangCL",

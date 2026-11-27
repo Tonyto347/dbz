@@ -82,3 +82,15 @@ ps2xRuntime/assets/badges/
 # orchestrator runtime state (dev-local corpus)
 tools/orchestrator/state.json
 tools/orchestrator/corpus/
+
+# AETHER AR: local install state (the user's ISO path, downloaded adb) and the built release packages
+ar/config.json
+ar/platform-tools/
+ar/status.txt
+ar/install.log
+/dist/
+# ...and what the install / the window write into the install folder: the root's short start-here text, the
+# window's own error report
+/AETHER AR - START HERE.txt
+ar/launcher-error.txt
+

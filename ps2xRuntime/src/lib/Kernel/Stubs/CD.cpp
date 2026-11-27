@@ -3,6 +3,7 @@
 #include "ps2_compat.h"
 #include <atomic>
 #include <mutex>
+#include <chrono>
 #include <cstdio>
 #include "Common.h"
 #include "CD.h"
@@ -10,6 +11,24 @@
 
 std::atomic<uint64_t> g_cdLoadReads{0}, g_cdLoadBytes{0};
 std::atomic<uint64_t> g_cdReadSerial{0};   // [cdedge3] every sceCdRead ever issued (never reset): "a read happened after X" for the CD state guard
+// [afstoc] the CRI partition loader reads an AFS archive's table of contents one sector per request at boot (BT3: into
+// 0x2c7180 -- a 1-entry table at lbn 0x7be, PZS3US1.AFS 14 sectors, then PZS3US2.AFS 255; the music is in the last).
+// A stream opened from an archive whose table is not complete gets its position from a half-summed size table: the
+// title music started 63 sectors too early and no music came for the whole run (12.11., AR quick start). Counted here
+// so the quick start waits for it (game_overrides.cpp [autotitle]) and a table that stops being read is noticed
+// ([afstoc] watchdog there: in AR boots where the Link session was rebuilt meanwhile, PZS3US2 stopped at 254 of 255).
+std::atomic<int> g_ps2xAfsTocsLoaded{0};
+std::atomic<bool> g_ps2xAfsTocBusy{false};
+static std::atomic<int64_t> g_ps2xAfsTocLastNs{0};   // when the table being read got its last sector (steady clock)
+static int64_t afsTocNowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// seconds since the table being read got its last sector; 0 when none is being read
+extern "C" double ps2xAfsTocStallSec()
+{
+    if (!g_ps2xAfsTocBusy.load(std::memory_order_relaxed)) return 0.0;
+    return double(afsTocNowNs() - g_ps2xAfsTocLastNs.load(std::memory_order_relaxed)) / 1e9;
+}
+extern std::atomic<uint64_t> g_bt3FrameCount;   // game_overrides.cpp
+extern std::atomic<int> g_ps2xVblankTurbo;      // Interrupt.cpp
 namespace
 {   // [cdedge3] the last 32 reads (destination, serial): "was THIS buffer read after serial S?" for the CD state guard
     struct CdReadRec { uint32_t dst = 0; uint64_t serial = 0; };
@@ -224,6 +243,34 @@ namespace ps2_stubs
                 if (d0 < w_hi && d1 > w_lo)
                     std::fprintf(stderr, "[cddst] lbn=0x%x sectors=%u dst=0x%x..0x%x ra=0x%x\n",
                                  selected.lbn, selected.sectors, d0, d1, getRegU32(ctx, 31));
+            }
+        }
+        if (ok && selected.sectors == 1u && (selected.buf & PS2_RAM_MASK) == 0x2c7180u)
+        {   // [afstoc] a single-sector read that starts with "AFS\0" opens a table; the next sectors of the same table
+            // follow one by one; the table is complete at ceil((8 + 8 * entries) / 2048) sectors. Only the partition
+            // loader's staging buffer (0x2c7180): an AFS header read anywhere else is not a table being loaded.
+            static uint32_t s_tocBase = 0, s_tocNeed = 0, s_tocGot = 0;
+            const uint32_t off = selected.buf & PS2_RAM_MASK;
+            if (off + 8u <= PS2_RAM_SIZE && std::memcmp(rdram + off, "AFS\0", 4) == 0)
+            {
+                uint32_t entries = 0; std::memcpy(&entries, rdram + off + 4u, 4);
+                s_tocBase = selected.lbn; s_tocGot = 1u; s_tocNeed = static_cast<uint32_t>((8ull + 8ull * entries + 2047ull) / 2048ull);
+                g_ps2xAfsTocLastNs.store(afsTocNowNs(), std::memory_order_relaxed);
+                g_ps2xAfsTocBusy.store(s_tocNeed > 1u, std::memory_order_relaxed);
+                std::fprintf(stderr, "[afstoc] table at lbn 0x%x: %u entries, %u sectors (frame %llu, turbo %d)\n", selected.lbn, entries, s_tocNeed, (unsigned long long)g_bt3FrameCount.load(std::memory_order_relaxed), g_ps2xVblankTurbo.load(std::memory_order_relaxed));
+            }
+            else if (s_tocNeed && selected.lbn == s_tocBase + s_tocGot)
+            {
+                g_ps2xAfsTocLastNs.store(afsTocNowNs(), std::memory_order_relaxed);
+                if ((++s_tocGot & 63u) == 0u)
+                    std::fprintf(stderr, "[afstoc]   %u / %u sectors (frame %llu, turbo %d)\n", s_tocGot, s_tocNeed, (unsigned long long)g_bt3FrameCount.load(std::memory_order_relaxed), g_ps2xVblankTurbo.load(std::memory_order_relaxed));
+            }
+            if (s_tocNeed && s_tocGot >= s_tocNeed)
+            {
+                const int n = g_ps2xAfsTocsLoaded.fetch_add(1, std::memory_order_relaxed) + 1;
+                g_ps2xAfsTocBusy.store(false, std::memory_order_relaxed);
+                std::fprintf(stderr, "[afstoc] table at lbn 0x%x complete (%u sectors, %d table(s) loaded, frame %llu)\n", s_tocBase, s_tocGot, n, (unsigned long long)g_bt3FrameCount.load(std::memory_order_relaxed));
+                s_tocNeed = 0;
             }
         }
         {   // [cdreadlog] every read that landed: destination range + which argument layout, so a late/misplaced read

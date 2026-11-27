@@ -1,0 +1,217 @@
+# AETHER AR -- start the game in the headset (Meta Quest over Link / Air Link, passthrough).
+#   start-ar.ps1           the room mode: 20 cm fighters fight in your room, your walls and furniture block them
+#   start-ar.ps1 -Screen   the screen mode: the whole game on a floating screen (no room), e.g. for the story
+# Settings come from ar\config.json (written by install.ps1, changed in the launcher window): the ISO, adb, the mode,
+# the room source, boundary, quick start.
+# What it is doing goes to ar\status.txt (one line; the AETHER AR window shows it -- this script runs minimized), and
+# whatever needs the player goes into a message box, never only into this window (release audit 31.10.).
+param([switch]$Screen)
+$ErrorActionPreference = 'Continue'   # adb notes on stderr must not end the script
+$ar = $PSScriptRoot
+$root = Split-Path -Parent $ar
+$env:ADB_MDNS = '0'   # no mDNS in an adb server started here: no Windows Firewall question (see AetherAR.ps1)
+$statusFile = Join-Path $ar 'status.txt'
+# (not "closing this ends the game": the game is a window of its own -- release audit 31.10.)
+$Host.UI.RawUI.WindowTitle = 'AETHER AR -- start script (use Stop in the AETHER AR window)'
+function Status($m) { Write-Host "[start-ar] $m"; try { [IO.File]::WriteAllText($statusFile, $m) } catch { } }
+function Tell($m, $icon = 'Information') {
+    Status $m
+    Add-Type -AssemblyName System.Windows.Forms
+    $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false }
+    [void][System.Windows.Forms.MessageBox]::Show($owner, $m, 'AETHER AR', 'OK', $icon)
+    $owner.Dispose()
+}
+
+# one start at a time: a second Start (or a second launcher window) would run two games on one headset and one save
+$mutex = New-Object System.Threading.Mutex($false, 'Local\AetherAR-start')
+$owned = $false
+# (abandoned = the start script before was killed by Stop / Restart: the lock is this one's now)
+try { $owned = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
+# said, not a silent exit (release audit 31.10.); the window keeps this line (it maps only its own stale lines to
+# "Not running")
+if (-not $owned) { Status 'AETHER AR is already starting or running in another window -- press Stop there (or close its message) first.'; exit 3 }
+
+$cfgPath = Join-Path $ar 'config.json'
+# (the AETHER AR window shows Install in this state -- Repair only once it is installed)
+if (-not (Test-Path $cfgPath)) { Tell "AETHER AR is not installed yet. Press Install in the AETHER AR window (or run 'Install AETHER AR.cmd' from the AETHER AR package again -- download the ZIP again if you deleted it)." 'Warning'; exit 1 }
+$cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
+function Opt($name, $default) { if ($cfg.PSObject.Properties.Name -contains $name -and $null -ne $cfg.$name -and "$($cfg.$name)" -ne '') { return $cfg.$name }; return $default }
+if (-not $Screen -and (Opt 'mode' 'room') -eq 'screen') { $Screen = $true }   # (an old config's 'portal' = the room mode)
+$quickStart = [bool](Opt 'quickStart' $true)
+$boundaryOff = [bool](Opt 'boundaryOff' $true)
+$useScan = (Opt 'roomSource' 'quest') -eq 'scan'
+$exeDir = Join-Path $root 'build\ps2xRuntime'
+$exe = Join-Path $exeDir 'ps2EntryRunner.exe'
+$elf = Join-Path $root 'games\bt3\work\SLUS_216.78'
+foreach ($f in @($exe, $elf)) { if (-not (Test-Path $f)) { Tell "The game is not built completely ($f is missing). Press Install in the AETHER AR window to build it again (or run 'Install AETHER AR.cmd' from the AETHER AR package again -- download the ZIP again if you deleted it)." 'Warning'; exit 1 } }
+# (-LiteralPath: [ ] in a file name are no wildcards -- release audit 31.10.)
+if (-not $cfg.iso -or -not (Test-Path -LiteralPath $cfg.iso -PathType Leaf)) { Tell "Your ISO is not at '$($cfg.iso)' any more. In the AETHER AR window press Change disc... and pick it (or plug its drive in), then press Start." 'Warning'; exit 1 }
+if ($useScan -and -not ($cfg.roomScan -and (Test-Path -LiteralPath $cfg.roomScan -PathType Leaf))) { Tell "The detailed room scan '$($cfg.roomScan)' is not there. Choose Room: Quest room in the AETHER AR window." 'Warning'; exit 1 }
+
+# adb (optional): wait for an awake headset in Link, pause the room boundary while the game runs.
+# A real adb.exe only: not in the temp folder, no file description (Google ships none; a dummy adb.exe -- ping.exe,
+# "TCP/IP Ping Command" -- has one). The same choice as the AETHER AR window's Find-Adb.
+function Is-RealAdb($p) {
+    if (-not $p -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { return $false }
+    foreach ($tmp in @([IO.Path]::GetTempPath(), $env:TEMP)) { if ($tmp -and $p.StartsWith($tmp.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false } }
+    try { return -not [Diagnostics.FileVersionInfo]::GetVersionInfo($p).FileDescription } catch { return $false }
+}
+function Find-Adb {
+    # the adb server that already runs first (another version would restart it and cut off every other program using
+    # it); ours (config / ar\platform-tools) before any other
+    $own = @(@("$($cfg.adb)", (Join-Path $ar 'platform-tools\adb.exe')) | Where-Object { $_ })
+    $run = @(Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $_.Path } | ForEach-Object { $_.Path } | Select-Object -Unique)
+    foreach ($p in $run) { if ($own -contains $p -and (Is-RealAdb $p)) { return $p } }
+    foreach ($p in $run) { if (Is-RealAdb $p) { return $p } }
+    foreach ($p in $own) { if (Is-RealAdb $p) { return $p } }
+    return $null
+}
+# every adb call hidden and with a time limit: its output, or $null when it did not answer (then killed). A hung adb
+# server or a stalled Wi-Fi connection held the start for good (01.11.)
+function Adb([string[]]$a, [int]$ms = 3000) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo($adb)
+    $psi.Arguments = (@($a | ForEach-Object { if ($_ -eq '' -or $_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } })) -join ' '
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $p = $null
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $out = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($ms)) { try { $p.Kill() } catch { }; Write-Host "[start-ar] adb $($a -join ' '): no answer in $ms ms"; return $null }
+        if (-not $out.Wait(1000)) { return '' }   # (a server it started that holds the pipe: never waited for)
+        return (@($out.Result -split "`r?`n") | Where-Object { $_ -ne '' }) -join "`n"
+    } catch { return '' } finally { if ($p) { $p.Dispose() } }
+}
+$adb = Find-Adb
+$haveAdb = [bool]$adb
+if ($haveAdb) {
+    $null = Adb @('start-server') 8000   # (starting the server takes a few seconds)
+    $all = Adb @('devices')
+    if ($null -eq $all) { Write-Host "[start-ar] adb does not answer -- going on without it"; $haveAdb = $false; $all = '' }
+    $devs = @(($all -split "`n") | Where-Object { $_ -match "`tdevice$" } | ForEach-Object { ($_ -split "`t")[0] })
+    # USB and Wi-Fi (adb tcpip) at once: one serial -- Wi-Fi first, it stays when the cable comes out
+    $wifi = $devs | Where-Object { $_ -match ':\d+$' } | Select-Object -First 1
+    if ($wifi) { $env:ANDROID_SERIAL = $wifi } elseif ($devs) { $env:ANDROID_SERIAL = @($devs)[0] }
+    if ($haveAdb -and -not $devs) { Write-Host "[start-ar] adb sees no headset (USB debugging off?) -- the game waits for the headset itself"; $haveAdb = $false }
+}
+# the boundary back on before anything else: left paused by an earlier run (its window closed), the room never loads
+if ($haveAdb) { $null = Adb @('shell', 'setprop debug.oculus.guardian_pause 0') }
+function Wait-Headset([int]$tries) {
+    if (-not $haveAdb) { return }
+    $said = $false
+    for ($i = 0; $i -lt $tries; $i++) {
+        $power = Adb @('shell', 'dumpsys power | grep mWakefulness=')
+        # the Link app on the headset: com.oculus.xrstreamingclient, since a Quest update (31.10.) com.meta.pclinkservice.server
+        $link = $(if ($null -ne $power) { Adb @('shell', 'pidof com.oculus.xrstreamingclient com.meta.pclinkservice.server') })
+        # (adb stopped answering: the game starts now and waits for the headset itself, with its own message)
+        if ($null -eq $power -or $null -eq $link) { $script:haveAdb = $false; return }
+        if (($power -match 'Awake') -and "$link".Trim()) { return }
+        if (-not $said) { Status 'Waiting for the headset: put it on and start Link in it (Quick Settings > Link, or Air Link). Still waiting with the headset on? Turn on the light -- the headset cannot track in the dark.'; $said = $true }
+        Start-Sleep 2
+    }
+    # (no word from adb for long: the game starts anyway and waits for the headset itself, with its own message)
+}
+Wait-Headset 180
+
+$vars = [ordered]@{
+    PS2X_ELF = $elf; PS2X_CD_IMAGE = $cfg.iso
+    PS2X_SEAMVK = '1'; PS2X_VK_NATIVE = '1'; PS2X_SEAMVK_SCALE = '3'
+    # Quest visual A/B: serialize GS kicks and CPU-decode smaller indexed textures together.
+    PS2X_ASYNC_KICK = '0'
+    PS2X_SEAMVK_GPUDECODE_MIN = '65536'
+    PS2X_AR_XR = '1'
+    PS2X_AUDIO_DEVICE = 'Oculus Virtual Audio'   # the game's sound into the headset
+}
+if ($quickStart) {   # no intro: 8x boot, START (+ CROSS on the movie) tapped through logos, movie and title -- and no
+                     # further: the player picks New Game / Continue and answers the memory card questions (Manuel
+                     # 10.11.: the mod must not go past that list; it used to jump straight into the duel menu)
+    # (no PS2X_FORCE_SKIP: it holds START+CROSS while the movie flag is on, and that flag outlives a skipped movie --
+    # it pushed through the title and the list; AUTOTITLE=2 skips the movie itself and stops at the title)
+    $vars.PS2X_AUTOTITLE = '2'; $vars.PS2X_TURBO = '8'
+}
+# the room: the headset's own room (Space Setup, over Link) unless the detailed scan is chosen (a developer option)
+if ($useScan) { $vars.PS2X_AR_SCAN = $cfg.roomScan; if ($cfg.roomWallScan -and (Test-Path -LiteralPath $cfg.roomWallScan -PathType Leaf)) { $vars.PS2X_AR_WALLSCAN = $cfg.roomWallScan } }
+else { $vars.PS2X_AR_SCAN = 'none' }
+if ($Screen) { $vars.PS2X_AR_SCREEN = '1' }
+foreach ($k in @('PS2X_AR_SCAN', 'PS2X_AR_WALLSCAN', 'PS2X_AR_UNITS_PER_M', 'PS2X_AR_SCREEN', 'PS2X_FORCE_SKIP', 'PS2X_AUTOTITLE', 'PS2X_TURBO', 'PS2X_MENU_JUMP', 'PS2X_MENU_AUTO')) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+Write-Host ("[start-ar] mode: {0}, room: {1}, quick start: {2}, boundary off: {3}" -f $(if ($Screen) { 'screen' } else { 'room' }), $(if ($vars.PS2X_AR_SCAN -ne 'none') { 'detailed scan' } else { 'Quest room' }), $quickStart, $boundaryOff)
+foreach ($k in $vars.Keys) { Set-Item "Env:$k" $vars[$k] }
+# the game's own PC window small (640 x 360, not 1280 x 720): it opened over the AETHER AR window and hid its status
+# line and Stop (audit 01.11.; the headset's picture does not depend on it). This process only, not in ar.env; a size
+# set by hand still wins.
+if (-not $env:PS2X_WINDOW_W) { $env:PS2X_WINDOW_W = '640' }
+if (-not $env:PS2X_WINDOW_H) { $env:PS2X_WINDOW_H = '360' }
+# the same for a start from the headset's Link app library (the runner reads savedata\ar.env)
+New-Item -ItemType Directory -Force (Join-Path $exeDir 'savedata') | Out-Null
+# -Encoding Default (the PC's ANSI code page), not ascii: the runner reads the bytes as they are (ifstream, _putenv_s)
+# and opens paths with narrow fopen, i.e. as ANSI -- non-ASCII profile paths used to be corrupted (31.10.)
+# (no byte-order mark: with Windows' "UTF-8 for worldwide language support" the Default encoding is UTF-8 WITH one, and
+# the runner then read "\xEF\xBB\xBFPS2X_ELF" -- review 31.10.)
+$envEnc = [Text.Encoding]::Default; if ($envEnc.CodePage -eq 65001) { $envEnc = New-Object Text.UTF8Encoding($false) }
+[IO.File]::WriteAllLines((Join-Path $exeDir 'savedata\ar.env'), [string[]]@($vars.Keys | ForEach-Object { "$_=$($vars[$_])" }), $envEnc)
+# this process only, not in $vars / ar.env: the game shows its own error box unless this PID is a live process, i.e.
+# unless this script is there to Tell it (a PID, not '1': a dead start script cannot tell anything)
+$env:AETHER_AR_LAUNCHER = "$PID"
+
+$flag = Join-Path $exeDir 'ar-restart.flag'; $rescan = Join-Path $exeDir 'ar-rescan.flag'; $ready = Join-Path $exeDir 'ar-layout.ready'
+$errFile = Join-Path $exeDir 'ar-error.txt'; $gameStatus = Join-Path $exeDir 'ar-status.txt'
+try {
+    for ($run = 1; $run -le 20; $run++) {
+        Remove-Item $flag, $rescan, $ready, $errFile, $gameStatus -ErrorAction SilentlyContinue
+        if ($run -gt 1) { Wait-Headset 300 }
+        Status 'The game is starting (the first start shows the memory card check and the logos for about 25 seconds).'
+        # not started (an antivirus / Smart App Control blocking the fresh exe): said. A blocked Start-Process throws, and
+        # inside this try it ended the whole loop without a word (release audit 31.10.) -- caught here; the finally still
+        # frees the lock and the boundary.
+        $p = $null; $why = ''
+        try { $p = Start-Process -FilePath $exe -WorkingDirectory $exeDir -PassThru -ArgumentList "`"$elf`"" -ErrorAction Stop } catch { $why = $_.Exception.Message }
+        if (-not $p) { Tell "Windows did not start the game ($exe): $why -- is it blocked by your antivirus? Allow it, then press Start." 'Warning'; exit 1 }
+        $null = $p.Handle   # (kept now: without it Windows PowerShell reports no exit code once the process is gone)
+        $lastGame = ''; $playing = $false; $t0 = Get-Date
+        while (-not $p.HasExited) {
+            Start-Sleep 1
+            # what the game says while it waits (for the headset): passed on to the window
+            if (Test-Path $gameStatus) {
+                $g = (Get-Content $gameStatus -Raw -ErrorAction SilentlyContinue)
+                if ($g -and $g -ne $lastGame) { $lastGame = $g; $playing = $false; Status $g.Trim() }
+            }
+            if ((Test-Path $ready) -and $haveAdb -and $boundaryOff) {
+                # the room is read (Space Setup located): the boundary may go now -- paused earlier, the room never loads
+                $null = Adb @('shell', 'setprop debug.oculus.guardian_pause 1')
+                Remove-Item $ready -ErrorAction SilentlyContinue
+                Write-Host "[start-ar] room boundary paused"
+            }
+            # running for 40 s without a stop, or the room read: it plays
+            if (-not $playing -and -not (Test-Path $errFile) -and ($lastGame -notlike 'Waiting*') -and ((Test-Path $ready) -or ((Get-Date) - $t0).TotalSeconds -gt 40)) { $playing = $true; Status 'Playing -- have fun. Press Stop in the AETHER AR window when you are done.' }
+            if ((Test-Path $flag) -or (Test-Path $rescan)) {
+                for ($i = 0; $i -lt 8 -and -not $p.HasExited; $i++) { Start-Sleep 1 }
+                if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }
+            }
+        }
+        $p.Refresh(); $code = $p.ExitCode
+        if ($haveAdb) { $null = Adb @('shell', 'setprop debug.oculus.guardian_pause 0') }
+        if ($code -eq 44 -or (Test-Path $errFile)) {
+            # [arfail] the game stopped with something the player has to do (no headset, Link settings, no room)
+            $why = if (Test-Path $errFile) { (Get-Content $errFile -Raw).Trim() } else { 'The game could not reach the headset or the room.' }
+            Tell $why 'Warning'
+            exit 0
+        }
+        if (Test-Path $rescan) {
+            # the in-game "read the room again" (menu button held 3 s): the room is read at every start
+            Tell "To change the room: in the headset open Settings > Physical space > Space setup and update this room. Then press Start in the AETHER AR window -- the game reads it anew."
+            exit 0
+        }
+        if (Test-Path $flag) {
+            # (the game may say why: ar-restart.flag holds one line -- e.g. its music did not load, 1.0.17; empty = the headset session)
+            $why = ''; try { $why = ([IO.File]::ReadAllText($flag)).Trim() } catch { }
+            if (-not $why) { $why = 'The headset session was lost -- starting the game again.' }
+            Status "$why ($run)"; Start-Sleep 3; continue
+        }
+        if ($code -eq 0) { Status 'The game has ended. Press Start to play again.'; exit 0 }
+        Tell "The game stopped unexpectedly (code $code). Press Start to play again. If it happens again, press Report a problem in the AETHER AR window and email the ZIP it saves on your desktop to contact@aether-xr.com." 'Warning'
+        exit 0
+    }
+    Tell 'The headset session was lost again and again -- the game stopped. Restart Link in the headset and the Meta Horizon Link app on this PC (formerly Meta Quest Link) -- or the headset itself --, then press Start.' 'Warning'
+} finally {
+    if ($haveAdb) { $null = Adb @('shell', 'setprop debug.oculus.guardian_pause 0') }
+    $mutex.ReleaseMutex()
+}

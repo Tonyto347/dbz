@@ -20,6 +20,7 @@ extern std::atomic<uint32_t> g_ps2FmvActive; // [fmvphase] defined in ps2_gs_gpu
 void ps2GsEmitFmvFrame();                   // [fmvblit] defined in ps2_gs_gpu.cpp
 extern std::atomic<uint32_t> g_ps2MovieActive;  // [movsync] defined in ps2_gs_gpu.cpp
 extern std::atomic<uint64_t> g_ps2MovieSession; // [movsync] defined in ps2_gs_gpu.cpp
+void ps2xNoteStreamStarted();   // [turbo] ps2_audio.cpp: the boot's turbo ends at the first stream
 
 // [movsync] FMV session tracker: INIT on the first served picture, END on Reset/Delete/finish/IsEnd.
 // Always maintained (the override reads g_ps2MovieActive); the log is gated by PS2X_MOVIEPROBE.
@@ -1973,6 +1974,7 @@ namespace ps2_stubs
     {
         static std::atomic<uint32_t> s_demuxRingEntryCount{0u};
         const uint32_t entryIdx = s_demuxRingEntryCount.fetch_add(1u, std::memory_order_relaxed);
+        ::ps2xNoteStreamStarted();   // [turbo] a movie is demuxed: real time from here
         if (entryIdx < 4u)
         {
             PS2_IF_AGRESSIVE_LOGS({

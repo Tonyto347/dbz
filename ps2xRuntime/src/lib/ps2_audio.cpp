@@ -305,11 +305,24 @@ void PS2AudioBackend::onStreamPcmMix(uint32_t streamId, const int16_t *samples,
     ps2xStreamLevel(streamId, samples, sampleCount);
 }
 
+// [turbo] set by the first music PCM (the stereo pair, streams 0/1) or the first movie demux (MPEG.cpp): the boot's
+// turbo ends there -- at once, here (game_overrides.cpp's turbo check runs with the pad reads, and the game reads no
+// pad while it loads the movie: the stream had been running at 8x for ~500 frames when that check saw it, 26.10.)
+std::atomic<bool> g_ps2xStreamStarted{ false };
+extern std::atomic<int> g_ps2xVblankTurbo;   // Interrupt.cpp
+void ps2xNoteStreamStarted()
+{
+    if (!g_ps2xStreamStarted.exchange(true, std::memory_order_relaxed) && g_ps2xVblankTurbo.exchange(1, std::memory_order_relaxed) > 1)
+        std::fprintf(stderr, "[turbo] the first stream (movie or music) began: real time from here\n");
+}
+
 void PS2AudioBackend::onStreamPcm(uint32_t streamId, const int16_t *samples, uint32_t sampleCount,
                                   uint32_t sampleRate)
 {
     if (!samples || sampleCount == 0u)
         return;
+    if (streamId <= 1u)
+        ps2xNoteStreamStarted();
 
     std::lock_guard<std::mutex> lock(m_streamMutex);
     StreamState &st = m_streams[streamId];
@@ -762,6 +775,14 @@ void PS2AudioBackend::serviceStreams()
     static ps2x_audio::Stream s_sePairStream = {};
     static bool s_sePaired = false;
     static std::set<uint32_t> s_sePairIds;
+    // [sepair] ring 5's `fed` when the last pair closed. `fed` is the play counter the guest's credit is computed from
+    // (streamProgress -> bt3SndIopConsume hands back (fed + gap) * 2 bytes and remembers what it handed back), so it
+    // must never go backwards. The pair used to set it to 0 on closing, to mark ring 5 "never played" for the next
+    // pair: the next jingle on 4+5 then counted from 0 again, below what the guest had already been credited, no space
+    // came back, ring 5 stayed full and its ADX player never decoded to the end -- the story's second FAILED screen in
+    // a row waited forever for that and never started its menu music (14.11., Manuel; 2 of 2 desktop repros).
+    // Fresh now means: nothing fed since the last close.
+    static uint64_t s_sePairFedMarkB = 0;
     if (!s_noPair)
     {
         constexpr uint32_t kA = 4u, kB = 5u;
@@ -773,7 +794,7 @@ void PS2AudioBackend::serviceStreams()
             if (!s_sePaired)
             {
                 const double sinceB = std::chrono::duration<double>(std::chrono::steady_clock::now() - B.burstStart).count();
-                const bool bFresh = !B.ring.empty() && B.fed == 0 && sinceB < 0.25 && !B.started;   // ring 5 has just begun a burst on a stream that has never played
+                const bool bFresh = !B.ring.empty() && B.fed == s_sePairFedMarkB && sinceB < 0.25 && !B.started;   // ring 5 has just begun a burst, nothing of it played yet
                 const bool aLive = A.sampleRate == B.sampleRate && (!A.ring.empty() || A.started);
                 if (bFresh && aLive)
                 {
@@ -836,7 +857,7 @@ void PS2AudioBackend::serviceStreams()
                     ps2x_audio::closeStream(s_sePairStream);
                     s_sePaired = false; s_sePairIds.clear();
                     A.started = m_impl->streams.find(kA) != m_impl->streams.end();   // its mono device stream is still open and running
-                    B.started = false; B.fed = 0;
+                    B.started = false; s_sePairFedMarkB = B.fed;   // (fed stays: the guest's credit counts on it)
                     std::fprintf(stderr, "[sepair] t=%.1fs rings %u+%u pair closed\n", tNow, kA, kB);
                 }
             }
