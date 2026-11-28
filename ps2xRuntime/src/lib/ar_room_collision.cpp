@@ -43,6 +43,7 @@
 void arRoomAddMesh(const float *roomTris, size_t count);   // [armesh] (defined below; ar_xr.cpp feeds it)
 void arRoomAddFurniture(const float *boxes, size_t count);   // [arfurn]
 extern "C" const char *ps2xExeDirC();   // main.cpp
+bool arRoomFightLive();                   // [arover] below: false once the fight is decided (result, menus)
 extern std::atomic<uint32_t> g_bt3StateLive;   // ps2_runtime.cpp: the game's screen state (menus, fights)
 
 namespace
@@ -221,6 +222,42 @@ namespace
     // (PS2X_AR_PORTAL is not read); its branches below and in ps2_seamvk / the shaders are dead code, left in place
     // only because the shared shaders also draw the room mode -- to be taken out in a cleanup of its own.
     constexpr bool portalMode() { return false; }
+    // [arsize] the fighters' size. One uniform scale for everything the game does -- the fighters, their moves, beams,
+    // knockback, flight -- so combat stays in proportion at every size: PS2X_AR_UNITS_PER_M game units per real metre
+    // (ar\start-ar.ps1 sets it from the AETHER AR window's "Fighter size"; default 59 = the 20 cm figure). A BT3 fighter
+    // is ~11.8 units tall, so height (m) = 11.8 / units-per-metre. [arresize] It can change while the game runs: the
+    // headset (Menu + right stick up / down) or the AETHER AR window (ar-size.request) asks, arRoomCollisionFrame applies it
+    // through the same room rebuild as re-placing the arena -- no headset-session restart.
+    constexpr float kFighterUnits = 11.8f;
+    // the AETHER AR window's slider, in its order (27.11.: finer steps between; 20-30 cm on a desk, 40 cm and up on the floor)
+    constexpr int kSizesCm[] = { 20, 25, 30, 40, 50, 60, 75, 90, 105, 120, 150, 180 };
+    std::atomic<float> g_unitsPerM{ 0.0f };               // 0 = not read from the start settings yet
+    std::atomic<int> g_sizeRequestCm{ 0 };                // a size asked for and not applied yet (0 = none)
+    // [arresize] after a resize onto a desk (or to a new place): each fighter once to this size's start point around the
+    // centre -- kept at their old spacing they walked off the desk and fought under the table (the 22.10. bug)
+    std::atomic<bool> g_regroup[2] = { false, false };
+    float unitsPerM()
+    {
+        float v = g_unitsPerM.load(std::memory_order_relaxed);
+        if (v <= 0.0f)
+        {
+            const char *u = std::getenv("PS2X_AR_UNITS_PER_M");
+            const float e = u && u[0] ? float(std::atof(u)) : 0.0f;
+            v = e >= 3.0f && e <= 200.0f ? e : (portalMode() ? 7.0f : 59.0f);   // (out of range: the default)
+            g_unitsPerM.store(v, std::memory_order_relaxed);
+        }
+        return v;
+    }
+    float fighterHeightM() { return kFighterUnits / unitsPerM(); }
+    // the list entry nearest to the current size (the start setting can be any number: the nearest one counts)
+    int sizeIndexNow()
+    {
+        const float cm = fighterHeightM() * 100.0f; int best = 0;
+        for (int i = 1; i < int(sizeof(kSizesCm) / sizeof(kSizesCm[0])); ++i) if (std::fabs(kSizesCm[i] - cm) < std::fabs(kSizesCm[best] - cm)) best = i;
+        return best;
+    }
+    // bigger than desk figures (the 20 / 30 cm sizes): the fight goes on the floor, never on a desk or a table-high top
+    bool floorSized() { return fighterHeightM() > 0.35f; }
     struct Portal
     {
         bool have = false;
@@ -615,6 +652,12 @@ namespace
         bool originGiven = true;
         if (g_haveOriginOverride) origin = g_originOverride;
         else if (const char *o = std::getenv("PS2X_AR_ORIGIN"); o && o[0]) std::sscanf(o, "%f,%f,%f", &origin.x, &origin.y, &origin.z);
+        else if ((haveScan || haveMesh) && floorSized())
+        {   // [arsize] fighters too big for a desk: the floor's most open spot below
+            g_deskFound = false; originGiven = false;
+            static bool s_said = false;
+            if (!s_said) { s_said = true; std::fprintf(stderr, "[arsize] fighters %.2f m tall: the fight goes on the floor\n", fighterHeightM()); }
+        }
         else if (haveScan || haveMesh) { origin = findDesk(pts); if (!g_deskFound) originGiven = false; }   // [ardesk] no table: the floor's middle below
         else originGiven = false;
         if (haveScan) if (const char *w = std::getenv("PS2X_AR_WALLSCAN"); w && w[0]) loadRawWalls(w, pts);   // after the desk search: play surfaces only there
@@ -754,7 +797,12 @@ namespace
                 }
                 V3 f; const bool haveFloor = floorCentre(pts, layoutFirst, f);
                 int bs = -1; float bestS = 0.0f;
-                if (bi < 0 && haveFloor)
+                if (floorSized() && haveFloor)
+                {   // [arsize] fighters too big for a desk: no desk, no table-high top -- the floor's most open spot below
+                    bi = -1;
+                    std::fprintf(stderr, "[arsize] fighters %.2f m tall: the fight goes on the floor, not on a desk\n", fighterHeightM());
+                }
+                if (bi < 0 && haveFloor && !floorSized())
                     for (size_t b = 0; b + 11 <= furn.size(); b += 11)
                     {   // [ardesk] no table: use the largest table-high top from the other furniture labels.
                         // Use one box at a time so its centre is a real surface, not a gap between several boxes.
@@ -839,9 +887,8 @@ namespace
             }
             else origin.y = floorY;
         }
-        const char *u = std::getenv("PS2X_AR_UNITS_PER_M");
-        // the portal mode is life-size: 7 units per metre makes Goku 1.7 m (the normal mode: 59, a 20 cm figure)
-        const float s = u && u[0] ? float(std::atof(u)) : portalMode() ? 7.0f : 59.0f;
+        // [arsize] game units per metre: the fighters' size (59 = 20 cm, the default; 7 was the portal mode's life-size)
+        const float s = unitsPerM();
         const char *y = std::getenv("PS2X_AR_YAW"); float yaw = (y && y[0] ? float(std::atof(y)) : 0.0f) * 3.14159265f / 180.0f;
         if (portalYaw) yaw = portalYawV;
         else if (!(y && y[0]) && layoutFirst < pts.size())
@@ -1661,11 +1708,17 @@ namespace
                 off[0] = off[1] = off[2] = 0.0f;
             FighterTrack &tk = g_track[i];
             V3 total{ 0, 0, 0 }; int hits = 0;
+            bool regrouped = false;   // [arresize] moved to a start point by a resize: a teleport, not a hit (no crash damage, no bounce)
             {   // [arspawn] the game's start points are 1.36 m from the arena centre (+-51.4, +-61.3 units) -- 2.7 m
                 // apart, far beyond any desk, so both fighters fell off it and fought under the table (22.10.). A fighter
                 // standing on a start point is moved to 0.3 m from the centre on the same side (every copy follows
                 // through the push path below). PS2X_AR_SPAWN_M=<m> sets the distance (0 = leave the game's points).
-                static const float s_spawnM = [](){ const char *v = std::getenv("PS2X_AR_SPAWN_M"); return v && v[0] ? float(std::atof(v)) : portalMode() ? 1.2f : 0.3f; }();   // [arportal] life-size: 2.4 m apart along the cut
+                // [arsize] the default grows with the fighters: 1.5 x their height (0.3 m at 20 cm, as before; 2.7 m at 1.8 m)
+                // ([arresize] worked out every frame: the size can change while the game runs; a set PS2X_AR_SPAWN_M stays)
+                static const float s_spawnEnv = [](){ const char *v = std::getenv("PS2X_AR_SPAWN_M"); return v && v[0] ? float(std::atof(v)) : -1.0f; }();
+                // (on a desk at most 0.3 m, as at 20 cm: the 30 cm figures' 0.45 m put them at the edge of a 1 m desk)
+                const float s_spawnM = s_spawnEnv >= 0.0f ? s_spawnEnv : portalMode() ? 1.2f
+                                     : floorSized() ? 1.5f * fighterHeightM() : std::min(1.5f * fighterHeightM(), 0.3f);   // [arportal] life-size: 2.4 m apart along the cut
                 // Every mode has its own start points: Dragon History's first fight puts them 1.3 and 1.5 m out (-76 14 /
                 // 88 0), at the room's walls, where the computer stood pressed into a wall and was "rescued" over and over
                 // (26.10.). So besides the duel's points, each fight's own are taken from the fighters: where a fighter
@@ -1675,7 +1728,8 @@ namespace
                 if (i == 0u)
                 {
                     const uint32_t gen = g_fightGen.load(std::memory_order_relaxed);
-                    if (gen != s_gen) { s_gen = gen; s_age = 0; s_have[0] = s_have[1] = false; s_still[0] = s_still[1] = 0; g_arWallCrash.store(0u); }   // ([arcrash] none carried into a new fight)
+                    if (gen != s_gen) { s_gen = gen; s_age = 0; s_have[0] = s_have[1] = false; s_still[0] = s_still[1] = 0; g_arWallCrash.store(0u);   // ([arcrash] none carried into a new fight)
+                                        g_regroup[0].store(false); g_regroup[1].store(false); }   // ([arresize] a new fight starts at its own start points)
                     if (firstThisFrame) ++s_age;
                 }
                 if (i < 2u && !s_have[i] && s_age < 120u && firstThisFrame)
@@ -1683,15 +1737,27 @@ namespace
                     const V3 cur{ p[0], p[1], p[2] };
                     s_still[i] = (std::fabs(cur.x - s_last[i].x) < 1e-4f && std::fabs(cur.z - s_last[i].z) < 1e-4f) ? s_still[i] + 1 : 0;
                     s_last[i] = cur;
-                    if (s_still[i] >= 5 && std::sqrt(cur.x * cur.x + cur.z * cur.z) > 0.45f * g_room.scale)
+                    if (s_still[i] >= 5 && std::sqrt(cur.x * cur.x + cur.z * cur.z) > 2.25f * fighterHeightM() * g_room.scale)   // [arsize] (0.45 m at 20 cm)
                     {
                         s_have[i] = true; s_own[i] = cur;
                         std::fprintf(stderr, "[arspawn] fighter %u: this fight's start point (%.1f %.1f), %.2f m from the centre\n", i, cur.x, cur.z, std::sqrt(cur.x * cur.x + cur.z * cur.z) / g_room.scale);
                     }
                 }
+                // (only in a running fight with its two fighters: on the character select the one preview fighter was moved
+                // -- and every RAM copy of its position with it; outside a fight the request waits, and a new fight clears it)
+                if (i < 2u && g_arFighterCount.load(std::memory_order_relaxed) >= 2u && arRoomFightLive() && g_regroup[i].exchange(false))
+                {   // [arresize] the size changed onto a desk / to a new place: this fighter to this size's start point on its
+                    // own side (the duel's sides, so the two never land on one spot), around the new centre; its height
+                    // stays (a fighter in the air stays in the air -- the game brings it down itself)
+                    const float d = (s_spawnM > 0.0f ? s_spawnM : std::min(1.5f * fighterHeightM(), 0.3f)) * g_room.scale;
+                    const float l = std::sqrt(kStart[i][0] * kStart[i][0] + kStart[i][1] * kStart[i][1]);
+                    total = { kStart[i][0] / l * d - p[0], 0.0f, kStart[i][1] / l * d - p[2] }; ++hits; regrouped = true;
+                    std::fprintf(stderr, "[arresize] fighter %u to its start point at the new size: (%.1f %.1f) -> (%.1f %.1f), %.2f m from the centre\n",
+                                 i, p[0], p[2], p[0] + total.x, p[2] + total.z, d / g_room.scale);
+                }
                 float pts[3][2] = { { kStart[0][0], kStart[0][1] }, { kStart[1][0], kStart[1][1] }, { 0.0f, 0.0f } }; int npts = 2;
                 if (i < 2u && s_have[i]) { pts[2][0] = s_own[i].x; pts[2][1] = s_own[i].z; npts = 3; }
-                if (s_spawnM > 0.0f)
+                if (s_spawnM > 0.0f && hits == 0)
                     for (int k = 0; k < npts; ++k)
                         if (std::fabs(p[0] - pts[k][0]) < 1.5f && std::fabs(p[2] - pts[k][1]) < 1.5f)
                         {
@@ -1945,7 +2011,12 @@ namespace
                     static std::vector<uint32_t> s_copies[8]; static uint32_t s_scanAt[8] = {};
                     const uint32_t s_frame = g_syncFrame;   // (frames, not calls: the game syncs 4-6 times a frame)
                     const float mag2 = total.x * total.x + total.y * total.y + total.z * total.z;
-                    if (mag2 > 4.0f && (s_copies[i].empty() || s_frame - s_scanAt[i] > 600u))
+                    // [arzerocopy] not for a position at the very origin: (0 0 0) is every 12 zero bytes of the 32 MB, and the
+                    // search took (up to 64 of) them for copies and wrote the fighter's position into them -- game memory
+                    // overwritten at random (a menu / character select acting up)
+                    const bool oldAtOrigin = std::fabs(old[0]) < 1e-3f && std::fabs(old[1]) < 1e-3f && std::fabs(old[2]) < 1e-3f;
+                    if (oldAtOrigin) s_copies[i].clear();
+                    if (!oldAtOrigin && mag2 > 4.0f && (s_copies[i].empty() || s_frame - s_scanAt[i] > 600u))
                     {
                         s_copies[i].clear(); s_scanAt[i] = s_frame;
                         for (uint32_t a = 0x100000u; a + 12u <= PS2_RAM_NATIVE_SIZE && s_copies[i].size() < 64; a += 4u)
@@ -1968,7 +2039,9 @@ namespace
                     // the wall), dropped below (it rests against it / slides along). Without this the game kept
                     // carrying the fighter outward every frame and the push-back grew to 136 units (21.10.).
                     const float tl = std::sqrt(total.x * total.x + total.y * total.y + total.z * total.z);
-                    if (tl > 1e-4f && total.y / tl > -0.7f)   // not floors (game up = -y): landing is the game's own
+                    // ([arresize] not for a resize's move to a start point: its direction is no surface -- a fighter flying from
+                    // a knock at that moment took the room crash's damage for it, and its motion was "bounced")
+                    if (!regrouped && tl > 1e-4f && total.y / tl > -0.7f)   // not floors (game up = -y): landing is the game's own
                     {
                         const V3 nrm{ total.x / tl, total.y / tl, total.z / tl };
                         for (uint32_t off : { 0x50u, 0x140u })
@@ -2344,6 +2417,27 @@ void arRoomRequestCentre(const float gameHit[3])
     g_placeAt = { gameHit[0], gameHit[1], gameHit[2] }; g_placePending = true;
 }
 
+// [arresize] ask for a fighter size (cm, one of the AETHER AR window's list; anything else goes to the nearest entry).
+// Applied by arRoomCollisionFrame through the room rebuild -- no headset-session restart.
+void arRoomRequestSizeCm(int cm)
+{
+    int best = 0;
+    for (int i = 1; i < int(sizeof(kSizesCm) / sizeof(kSizesCm[0])); ++i) if (std::abs(kSizesCm[i] - cm) < std::abs(kSizesCm[best] - cm)) best = i;
+    g_sizeRequestCm.store(kSizesCm[best], std::memory_order_relaxed);
+    std::fprintf(stderr, "[arresize] size asked for: %d cm\n", kSizesCm[best]);
+}
+// [arresize] one step bigger (+1) or smaller (-1) along the list, from the size asked for last (or the current one)
+void arRoomStepSize(int dir)
+{
+    const int n = int(sizeof(kSizesCm) / sizeof(kSizesCm[0]));
+    const int pending = g_sizeRequestCm.load(std::memory_order_relaxed);
+    int i = sizeIndexNow();
+    if (pending > 0) for (int k = 0; k < n; ++k) if (kSizesCm[k] == pending) i = k;
+    const int j = std::max(0, std::min(n - 1, i + (dir > 0 ? 1 : -1)));
+    if (j != i || pending > 0) arRoomRequestSizeCm(kSizesCm[j]);
+    else std::fprintf(stderr, "[arresize] already the %s size (%d cm)\n", dir > 0 ? "largest" : "smallest", kSizesCm[i]);
+}
+
 // Nearest room triangle along a game-space ray (either side). *floor = 1 when it is a standable, upward surface.
 bool arRoomRaycast(const float o[3], const float d[3], float maxT, float hit[3], int *floor)
 {
@@ -2541,11 +2635,47 @@ void arRoomCollisionFrame(uint8_t *rdram)
                 }
             }
         }
+        bool placeAnew = false;
+        {   // [arresize] a size asked for while the game runs: from the AETHER AR window (ar-size.request next to the exe: a
+            // number of cm, looked for about twice a second) or the headset (arRoomStepSize). Applied at once -- in a fight
+            // too: re-placing the arena rebuilds the room mid-fight the same way. One uniform scale, so moves, beams and
+            // flight stay in proportion. desk <-> floor sizes: the fight's place is chosen anew.
+            static uint32_t s_poll = 0;
+            if ((++s_poll % 30u) == 0u)
+                if (const char *xd = ps2xExeDirC())
+                {
+                    const std::string rf = std::string(xd) + "/ar-size.request";
+                    if (FILE *fp = std::fopen(rf.c_str(), "rb"))
+                    {
+                        int cm = 0; const int got = std::fscanf(fp, "%d", &cm); std::fclose(fp); std::remove(rf.c_str());
+                        if (got == 1) arRoomRequestSizeCm(cm);
+                    }
+                }
+            const int cm = g_sizeRequestCm.exchange(0, std::memory_order_relaxed);
+            if (cm > 0 && !g_room.ready) g_sizeRequestCm.store(cm, std::memory_order_relaxed);   // (no room yet: kept for when it is there)
+            else if (cm > 0 && cm != kSizesCm[sizeIndexNow()])
+            {
+                const bool wasFloor = floorSized();
+                g_unitsPerM.store(1180.0f / float(cm), std::memory_order_relaxed);
+                placeAnew = floorSized() != wasFloor;
+                rebuild = true;
+                // on a desk (any desk size) or at a new place: both fighters back to this size's start points. On the
+                // floor, from floor size to floor size, they stay where they are -- the walls keep them in (a fighter
+                // outside the room is put back inside the nearest wall), and a fight mid-move is not interrupted.
+                if (!floorSized() || placeAnew) { g_regroup[0].store(true); g_regroup[1].store(true); }
+                std::fprintf(stderr, "[arresize] fighters now %d cm tall (%.2f game units per metre)%s\n", cm, unitsPerM(),
+                             placeAnew ? (floorSized() ? " -- the fight moves to the floor" : " -- the fight moves to a desk / table") : "");
+                // what the game runs at now, for the AETHER AR window (its list follows, and the next Start keeps it)
+                if (const char *xd = ps2xExeDirC())
+                    if (FILE *fp = std::fopen((std::string(xd) + "/ar-size.current").c_str(), "w")) { std::fprintf(fp, "%d\n", cm); std::fclose(fp); }
+            }
+        }
         if (rebuild)
         {
             std::lock_guard<std::mutex> l(g_placeMx);
             if (picked) { g_originOverride = pickedRoom; g_haveOriginOverride = true; g_overrideAligned = g_room.aligned; g_overridePicked = true;
                           std::fprintf(stderr, "[arplace] arena centre -> room (%.3f %.3f %.3f) m\n", pickedRoom.x, pickedRoom.y, pickedRoom.z); }
+            else if (placeAnew) { g_haveOriginOverride = false; g_overridePicked = false; }   // [arresize] desk <-> floor: a new place
             else if (meshIn && !g_overridePicked) g_haveOriginOverride = false;   // [armesh] the room's mesh came: the desk is searched in it
             // (not from the empty first room -- no floor yet, its origin is the frame's 0 --: the first real room picks its
             // own centre, a table or the floor's middle; release audit 31.10.)
@@ -2674,7 +2804,9 @@ size_t arRoomOccluder(const float **xyz)
         // (more than a whole fighter: a body flying head first reaches past the collision's axis). Around the corner of
         // an L-shaped room a wall still hides what is farther behind it.
         constexpr float kShellBackM = 0.30f;
-        const float back = kShellBackM * g_room.scale;
+        // [arsize] "more than a whole fighter" at every size: 1.5 x the fighters' height, never under 0.3 m (0.3 m at 20 /
+        // 30 cm, as before; at 1.8 m a head-first flight near a wall had its head cut off by a 0.3 m margin)
+        const float back = std::max(kShellBackM, 1.5f * fighterHeightM()) * g_room.scale;
         size_t moved = 0, ceiling = 0;
         for (const Tri &t : g_room.tris)
             if (!t.stage && (!portalMode() || t.layout))   // [arportal] the arena's ground is drawn by the game; in portal mode only room surfaces hide anything

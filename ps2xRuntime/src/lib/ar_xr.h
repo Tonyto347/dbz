@@ -60,6 +60,10 @@ bool arRoomAnchorZUp();
 // [arplace] nearest room surface along a game-space ray (*floor = 1 for a standable one); move the arena centre there
 bool arRoomRaycast(const float o[3], const float d[3], float maxT, float hit[3], int *floor);
 void arRoomRequestCentre(const float gameHit[3]);
+// [arresize] the fighters' size while the game runs (the room is rebuilt, no session restart): one step bigger (+1) /
+// smaller (-1) along the AETHER AR window's list, or a size in cm
+void arRoomStepSize(int dir);
+void arRoomRequestSizeCm(int cm);
 // [arlayout] the headset's Space Setup walls / floor / ceiling, room-space triangles (xyz x3 each), added to the scan
 void arRoomAddLayout(const float *roomTris, size_t count);
 // [armesh] the headset's own room mesh (Space Setup scan, read over Link), room space like the layout: without a

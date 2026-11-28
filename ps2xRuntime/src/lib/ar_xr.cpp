@@ -21,6 +21,9 @@
 
 extern "C" const char *ps2xExeDirC();   // main.cpp
 extern "C" [[noreturn]] void ps2xHardExit(int code);   // main.cpp [arexit]: ends the process without the DLLs' detach (it hung)
+extern "C" bool ps2xRestartArranged();   // main.cpp [artile]: the start script restarts the game, or a new copy is started here
+extern "C" bool ps2xLauncherAlive();      // main.cpp [artile]: the start script (AETHER_AR_LAUNCHER) is running
+extern "C" bool ps2xRunHidden(const char *cmdline);   // main.cpp [artile]: a program started without a window, not waited for
 #if defined(_WIN32)
 #if !defined(_WINUSER_)
 extern "C" __declspec(dllimport) int __stdcall MessageBoxA(struct HWND__ *, const char *, const char *, unsigned int);   // (user32; windows.h comes in through Granite's logging.hpp today -- these only cover it going away)
@@ -51,6 +54,8 @@ extern "C" bool (*ps2xExtraPad)(int port, uint16_t *buttons, uint8_t *lx, uint8_
 namespace arxr
 {
     [[noreturn]] void fail(const char *m);   // [arfail] below; the room check ([arlayout] one room) uses it
+    void status(const char *m);              // [arstatus] below; the room wait ([arroomwait]) uses it
+    bool needRoom();                         // below; the lost-room stop ([arroomlost]) asks it
     namespace
     {
         struct State
@@ -96,6 +101,8 @@ namespace arxr
             // [arlayout] the headset's Space Setup room (walls, floor, ceiling): closes every gap of the scan
             bool haveScene = false; int layoutStage = 0;   // 0 idle, 1 room asked, 2 planes asked, 3 planes loaded, 4 done
             XrAsyncRequestIdFB layoutQuery = 0, planeQuery = 0; int layoutTries = 0; uint32_t layoutWaitFrames = 0;
+            int noRoomTries = 0;   // [arroomwait] answers with no room yet (its own count: layoutTries also limits the plane retries)
+            bool resizedThisHold = false;   // [arresize] the Menu button held now has resized (no room rescan, no START for that hold)
             // more than one Space Setup room on the headset (another place, or a home with several): each try takes the
             // next one, and the room the player stands in wins (31.10.: always the first one, a room elsewhere never located)
             uint32_t roomCount = 0, roomPick = 0;
@@ -825,7 +832,19 @@ namespace arxr
             {   // not one plane located (23.10.: 0 of 10 after a headset restart, the next run all 10): ask again
                 ++g.layoutTries; g.planes.clear(); g.planeUuids.clear(); g.layoutStage = 0;
                 std::fprintf(stderr, "[arlayout] no plane located yet -- asking for the room again (%d)\n", g.layoutTries);
+                // [arroomlost] 27.11.: the Quest kept a saved room it could not find around the player (0 of 10 planes, two
+                // runs in a row) and the game went on silently with the flat game screen -- "no fighters in my room".
+                // The window says it from the 2nd try; after the last one the game stops and says what to do.
+                if (g.layoutTries == 2)
+                    status("Your Quest has a saved room but cannot find it around you yet -- look around the room with the lights on. Still nothing? Set up the room you are in: in the headset, Settings > Physical space > Space setup.");
                 return;
+            }
+            if (tris.empty() && needRoom() && !arScreenMode())
+            {
+                std::fprintf(stderr, "[arfail] the Space Setup room's planes were never located (%d tries)\n", g.layoutTries);
+                fail("Your Quest has a saved room, but it cannot find it around you (the room may be from another place, or the headset lost track of it after waking up). "
+                     "Look around the room with the lights on and press Start again. If it happens again, set up the room you are in: in the headset, Settings > Physical space > Space setup "
+                     "(or turn on Options > Scan the room before each game). Or choose Mode: Screen to play without the room.");
             }
             if (!tris.empty())
             {
@@ -1079,8 +1098,12 @@ namespace arxr
                         ev = { XR_TYPE_EVENT_DATA_BUFFER }; continue;
                     }
                     if (g.layoutStage == 1 && e.requestId == g.layoutQuery)
-                    {   // no room came back (yet): ask again a few times, then give up loudly
-                        if (++g.layoutTries < 4) { std::fprintf(stderr, "[arlayout] no Space Setup room in the answer (%d) -- asking again\n", int(e.result)); g.layoutStage = 0; g.layoutRetryAt = std::chrono::steady_clock::now() + std::chrono::seconds(3); }
+                    {   // no room came back (yet): ask again, then give up loudly. [arroomwait] 27.11.: after the headset woke
+                        // up it answered "no room" for half a minute and gave its saved room two minutes later (it was still
+                        // finding where it is) -- 4 tries 3 s apart ended the start with "No room came from the headset".
+                        // Now about 90 s (30 tries), and the window says what is going on after the first miss.
+                        if (g.noRoomTries == 0) status("Your Quest is still finding your room -- look around the room for a moment (the game waits for it).");
+                        if (++g.noRoomTries < 30) { std::fprintf(stderr, "[arlayout] no Space Setup room in the answer (%d) -- asking again (%d)\n", int(e.result), g.noRoomTries); g.layoutStage = 0; g.layoutRetryAt = std::chrono::steady_clock::now() + std::chrono::seconds(3); }
                         else { std::fprintf(stderr, "[arlayout] the headset reports NO Space Setup room: the scan's gaps stay open (run Space Setup on the Quest)\n"); g.layoutStage = 4; }
                     }
                     else if (e.requestId == g.planeQuery && g.layoutStage == 2)
@@ -1283,8 +1306,22 @@ namespace arxr
                             closeForExit();   // (the session first, as for the rescan)
                             ps2xHardExit(0);
                         }
+                        // [arresize] Menu held + right stick up / down: the fighters one step bigger / smaller along the size list
+                        // (20 cm .. 1.8 m, 12 steps -- kSizesCm), applied at once through the room rebuild. One step per push: the stick goes
+                        // back to the middle before the next. A Menu hold that resized never becomes the 3 s room rescan below
+                        // (that one ends the game) -- only letting go of Menu arms it again.
+                        static int s_sizeDir = 0;
+                        if (!btn[4]) g.resizedThisHold = false;
+                        const int sizeDir = (btn[4] && !grip[0] && !grip[1] && !selectNow[0] && !selectNow[1])
+                                                ? (stick[1][1] > 0.7f ? 1 : stick[1][1] < -0.7f ? -1 : 0) : 0;
+                        if (sizeDir != 0 && sizeDir != s_sizeDir)
+                        {
+                            arRoomStepSize(sizeDir); g.resizedThisHold = true;
+                            std::fprintf(stderr, "[arresize] headset: Menu + right stick %s\n", sizeDir > 0 ? "up (bigger)" : "down (smaller)");
+                        }
+                        s_sizeDir = sizeDir;
                         static auto s_since = std::chrono::steady_clock::time_point{};
-                        const bool held = btn[4] && !grip[0] && !grip[1] && !selectNow[0] && !selectNow[1];
+                        const bool held = btn[4] && !grip[0] && !grip[1] && !selectNow[0] && !selectNow[1] && !g.resizedThisHold && sizeDir == 0;
                         if (!held) s_since = {};
                         else if (s_since == std::chrono::steady_clock::time_point{}) s_since = std::chrono::steady_clock::now();
                         else if (std::chrono::steady_clock::now() - s_since > std::chrono::seconds(3))
@@ -1295,6 +1332,18 @@ namespace arxr
                             closeForExit();   // (not shutdown(): its GPU wait inside this frame never returned)
                             // the flag only now: start-ar.ps1 kills the game 8 s after it appears (review 31.10.)
                             if (const char *xd = ps2xExeDirC()) { std::string f = std::string(xd) + "/ar-rescan.flag"; if (FILE *fp = std::fopen(f.c_str(), "w")) std::fclose(fp); }
+                            // [artile] started from the headset's tile there is no start script to take over: it is started
+                            // here (hidden) with -ScanNow -- it opens the AETHER Room Scan on the headset, brings Link back when
+                            // the scan is done and starts the game again with the new room. A room change from the headset alone
+                            // (27.11.: "move the game around -- another room").
+                            if (!ps2xLauncherAlive())
+                                if (const char *xd = ps2xExeDirC())
+                                {
+                                    const std::string cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+                                                            std::string(xd) + "\\..\\..\\ar\\start-ar.ps1\" -ScanNow";
+                                    const bool ok = ps2xRunHidden(cmd.c_str());
+                                    std::fprintf(stderr, "[artile] no start script: %s it for the room scan (%s)\n", ok ? "started" : "could NOT start", cmd.c_str()); std::fflush(stderr);
+                                }
                             ps2xHardExit(43);
                         }
                     }
@@ -1357,7 +1406,29 @@ namespace arxr
                     }
                     uint16_t pressed = 0;
                     auto set = [&](bool on, int bit) { if (on) pressed |= uint16_t(1u << bit); };
-                    set(replaceNow[0], 1); set(replaceNow[1], 2); set(btn[4], 3);
+                    set(replaceNow[0], 1); set(replaceNow[1], 2);
+                    {   // [arresize] START from the Menu button, kept back while Menu might be the size control (Menu + right
+                        // stick): pressed on a menu or the character select START could confirm or start the match. A tap
+                        // still gives START (a short pulse when it is let go); held, START comes after 0.2 s -- unless the
+                        // stick resized in that time, then the game gets no START for that hold. A pause in a fight works
+                        // as before (0.2 s later at most).
+                        static bool s_menuWas = false, s_pending = false, s_startOn = false;
+                        static std::chrono::steady_clock::time_point s_down{}, s_pulseUntil{};
+                        const auto tn = std::chrono::steady_clock::now();
+                        if (btn[4] && !s_menuWas) { s_down = tn; s_pending = true; s_startOn = false; }
+                        if (btn[4] && s_pending)
+                        {
+                            if (g.resizedThisHold) s_pending = false;   // a resize in this hold: no START
+                            else if (tn - s_down >= std::chrono::milliseconds(200)) { s_pending = false; s_startOn = true; }
+                        }
+                        if (!btn[4] && s_menuWas)
+                        {
+                            if (s_pending) s_pulseUntil = tn + std::chrono::milliseconds(150);   // a tap: START once
+                            s_pending = false; s_startOn = false;
+                        }
+                        s_menuWas = btn[4];
+                        set((btn[4] && s_startOn) || tn < s_pulseUntil, 3);
+                    }
                     // [arpadfight] a fight runs -- in EVERY mode. arFightActive() is the room's question (the fighters in the
                     // room) and says no on the screen, and the pad asked it: in screen mode a fight got the menus' stick, a
                     // D-pad that pulses after half a second (110 of every 280 ms) and no analog axes. The fighter moved in
@@ -1367,24 +1438,40 @@ namespace arxr
                     const bool inFight = arRoomFightLive() && (arScreenMode() || arRoomFighterCount() >= 2u);
                     {   // [armenu] The left stick drives menus as discrete D-pad input. Keep one direction until the
                         // stick returns through its dead band, so diagonal hand movement cannot alternate menu axes.
+                        // [armenudrift] 27.11.: the character select's names kept changing by themselves. A Quest stick under
+                        // a resting thumb (or a little drift) sat past the old 0.5 / 0.3 marks often enough to step the
+                        // cursor. Menus now want a firm push (0.6 to start, 0.35 to keep it) and repeat only after 0.6 s;
+                        // the fight keeps its own analog stick, untouched.
                         static int s_dir = -1; static std::chrono::steady_clock::time_point s_since{};
                         const float x = stick[0][0], y = stick[0][1], ax = std::fabs(x), ay = std::fabs(y);
-                        const int strong = std::max(ax, ay) >= 0.5f ? (ay >= ax ? (y > 0.0f ? 4 : 6) : (x > 0.0f ? 5 : 7)) : -1;
+                        const float enter = inFight ? 0.5f : 0.6f, keep = inFight ? 0.3f : 0.35f;
+                        const int strong = std::max(ax, ay) >= enter ? (ay >= ax ? (y > 0.0f ? 4 : 6) : (x > 0.0f ? 5 : 7)) : -1;
                         int want = -1;
                         if (s_dir >= 0)
                         {
                             const bool vert = s_dir == 4 || s_dir == 6;
                             const float along = vert ? (s_dir == 4 ? y : -y) : (s_dir == 5 ? x : -x);   // in the held direction
-                            if (along >= 0.3f) want = s_dir;
+                            if (along >= keep) want = s_dir;
                             else if (strong >= 0 && strong != s_dir) want = strong;
                         }
                         else want = strong;
                         const auto now = std::chrono::steady_clock::now();
-                        if (want != s_dir) { s_dir = want; s_since = now; }
+                        if (want != s_dir)
+                        {
+                            s_dir = want; s_since = now;
+                            // what the menus get from the stick (rate-limited): a cursor that moves by itself shows here
+                            static int s_logged = 0;
+                            if (!inFight && s_dir >= 0 && s_logged < 400)
+                            {
+                                ++s_logged;
+                                std::fprintf(stderr, "[armenupad] menu %s from the left stick (%.2f %.2f)\n",
+                                             s_dir == 4 ? "UP" : s_dir == 6 ? "DOWN" : s_dir == 5 ? "RIGHT" : "LEFT", x, y);
+                            }
+                        }
                         if (s_dir >= 0)
                         {
                             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_since).count();
-                            set(inFight || ms < 500 || (ms - 500) % 280 < 110, s_dir);
+                            set(inFight || ms < 600 || (ms - 600) % 280 < 110, s_dir);
                         }
                     }
                     // [arplace] a trigger pull that sets the fight's spot is ours, not L1 / R1: pulled while aiming at a
@@ -1398,7 +1485,15 @@ namespace arxr
                     }
                     set(grip[0], 8); set(grip[1], 9); set(selectNow[0] && !s_trigOurs[0], 10); set(selectNow[1] && !s_trigOurs[1], 11);
                     set(btn[3], 12); set(btn[1], 13); set(btn[0], 14); set(btn[2], 15);
-                    auto axis = [](float v) { return uint8_t(std::clamp(128.0f + v * 127.0f, 0.0f, 255.0f)); };
+                    // [armenudrift] a dead zone: a resting thumb / a little drift reads as the middle (the PS2 pad's own
+                    // sticks rest at 128); past it the full range is kept, so a fight's movement feels the same
+                    auto axis = [](float v) {
+                        const float a = std::fabs(v), dz = 0.15f;
+                        const float s = a <= dz ? 0.0f : std::copysign((a - dz) / (1.0f - dz), v);
+                        return uint8_t(std::clamp(128.0f + s * 127.0f, 0.0f, 255.0f));
+                    };
+                    // [arresize] Menu held + the right stick is the size control: the game does not get that stick then
+                    const bool sizeCombo = btn[4] && !grip[0] && !grip[1];
                     std::lock_guard<std::mutex> l(g.padMx);
                     {   // the first 40 changes of what is pressed (to see the controller reach the game)
                         static uint16_t s_last = 0; static int s_n = 0;
@@ -1406,7 +1501,7 @@ namespace arxr
                     }
                     g.padButtons = uint16_t(~pressed);
                     g.padAxes[0] = axis(inFight ? stick[0][0] : 0.0f); g.padAxes[1] = axis(inFight ? -stick[0][1] : 0.0f);
-                    g.padAxes[2] = axis(stick[1][0]); g.padAxes[3] = axis(-stick[1][1]);
+                    g.padAxes[2] = axis(sizeCombo ? 0.0f : stick[1][0]); g.padAxes[3] = axis(sizeCombo ? 0.0f : -stick[1][1]);
                     g.padLive = true;   // the pad is never blocked by the placement (22.10.: it locked the menus)
                 }
             }
@@ -1705,21 +1800,71 @@ namespace arxr
         // an earlier run's [arfail] text goes: a start from the Link app library has no start script to clear it, and
         // the AETHER AR window showed a long-fixed problem (review 31.10.)
         if (const char *xd = ps2xExeDirC()) std::remove((std::string(xd) + "/ar-error.txt").c_str());
-        uint32_t n = 0;
-        if (!XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &n, nullptr)) || n == 0) fail(msg::kNoRuntime);   // [arfail]
-        std::vector<XrExtensionProperties> props(n, { XR_TYPE_EXTENSION_PROPERTIES });
-        xrEnumerateInstanceExtensionProperties(nullptr, n, &n, props.data());
+        std::vector<XrExtensionProperties> props;
         auto has = [&](const char *e) { for (const auto &p : props) if (!std::strcmp(p.extensionName, e)) return true; return false; };
+        auto readExtensions = [&]()
+        {
+            uint32_t n = 0;
+            if (!XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &n, nullptr)) || n == 0) fail(msg::kNoRuntime);   // [arfail]
+            props.assign(n, XrExtensionProperties{ XR_TYPE_EXTENSION_PROPERTIES });
+            xrEnumerateInstanceExtensionProperties(nullptr, n, &n, props.data());
+            props.resize(n);
+            g.havePassthrough = has(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+            g.haveQuery = has(XR_FB_SPATIAL_ENTITY_EXTENSION_NAME) && has(XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME);
+            g.haveScene = g.haveQuery && has(XR_FB_SCENE_EXTENSION_NAME);
+            g.haveMesh = g.haveScene && has(XR_META_SPATIAL_ENTITY_MESH_EXTENSION_NAME);
+        };
+        readExtensions();
         if (!has(XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) { std::fprintf(stderr, "[arxr] the OpenXR runtime has no Vulkan (is Meta Quest Link the active runtime?)\n"); fail(msg::kRuntime); }
+        if (!g.havePassthrough || (needRoom() && !g.haveScene))
+        {   // [arlinkwait] Link offers passthrough and the room only while a headset is connected (probe 27.11.: 36 extensions
+            // without the headset, 91 with it). Started before Link had the headset, the game took the short list for
+            // "passthrough is off in the Link settings" and stopped with that advice (23.11. and 24.11.). So: wait for the
+            // headset on a bare instance (Vulkan only -- an instance's extensions are fixed when it is made), give Link a
+            // few seconds to add the rest, and only then decide. The real instance is made below with the full list.
+            std::fprintf(stderr, "[arlinkwait] the runtime offers %zu extensions, passthrough %s, room %s: waiting for Link to connect the headset\n",
+                         props.size(), g.havePassthrough ? "yes" : "no", g.haveScene ? "yes" : "no");
+            const char *vkOnly = XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME;
+            XrInstanceCreateInfo pci{ XR_TYPE_INSTANCE_CREATE_INFO };
+            std::strcpy(pci.applicationInfo.applicationName, "AETHER AR");
+            std::strcpy(pci.applicationInfo.engineName, "BT3-Recomp");
+            pci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 34);
+            pci.enabledExtensionCount = 1; pci.enabledExtensionNames = &vkOnly;
+            XrInstance probe = XR_NULL_HANDLE;
+            if (!check(xrCreateInstance(&pci, &probe), "xrCreateInstance (waiting for the headset)")) fail(msg::kNoRuntime);
+            XrSystemGetInfo psi{ XR_TYPE_SYSTEM_GET_INFO }; psi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+            XrSystemId psys = XR_NULL_SYSTEM_ID;
+            const auto t0 = std::chrono::steady_clock::now(); bool said = false;
+            for (;;)
+            {
+                const XrResult r = xrGetSystem(probe, &psi, &psys);
+                if (XR_SUCCEEDED(r)) break;
+                if (r != XR_ERROR_FORM_FACTOR_UNAVAILABLE || std::chrono::steady_clock::now() - t0 > std::chrono::minutes(5))
+                {
+                    check(r, "xrGetSystem (waiting for the headset)");
+                    within(6, [probe]() { xrDestroyInstance(probe); });
+                    fail(msg::kNoHeadset);
+                }
+                if (!said) { said = true; status("Waiting for the headset: put it on and start Link in it (Quick Settings > Link, or Air Link). Still waiting with the headset on? Turn on the light -- the headset cannot track in the dark."); }
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+            within(6, [probe]() { xrDestroyInstance(probe); });
+            // the headset is there: Link adds passthrough and the room within moments of it
+            for (int i = 0; i < 20 && (!g.havePassthrough || (needRoom() && !g.haveScene)); ++i)
+            {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                readExtensions();
+            }
+            std::fprintf(stderr, "[arlinkwait] headset connected after %.0f s: %zu extensions, passthrough %s, room %s\n",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), props.size(),
+                         g.havePassthrough ? "yes" : "no", g.haveScene ? "yes" : "no");
+            if (said) status("The headset is there -- starting.");
+        }
         std::vector<const char *> ext{ XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME };
-        g.havePassthrough = has(XR_FB_PASSTHROUGH_EXTENSION_NAME);
         if (g.havePassthrough) ext.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
-        g.haveQuery = has(XR_FB_SPATIAL_ENTITY_EXTENSION_NAME) && has(XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME);
         if (g.haveQuery) { ext.push_back(XR_FB_SPATIAL_ENTITY_EXTENSION_NAME); ext.push_back(XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME); if (has(XR_FB_SPATIAL_ENTITY_STORAGE_EXTENSION_NAME)) ext.push_back(XR_FB_SPATIAL_ENTITY_STORAGE_EXTENSION_NAME); }
-        g.haveScene = g.haveQuery && has(XR_FB_SCENE_EXTENSION_NAME);
         if (g.haveScene) ext.push_back(XR_FB_SCENE_EXTENSION_NAME);
         if (g.haveScene && has(XR_FB_SPATIAL_ENTITY_CONTAINER_EXTENSION_NAME)) ext.push_back(XR_FB_SPATIAL_ENTITY_CONTAINER_EXTENSION_NAME);   // [arfurn]
-        g.haveMesh = g.haveScene && has(XR_META_SPATIAL_ENTITY_MESH_EXTENSION_NAME);
         if (g.haveMesh) ext.push_back(XR_META_SPATIAL_ENTITY_MESH_EXTENSION_NAME);
         // [arhold] the PC clock in XrTime: the room's anchors are located at a time Link has them for (now minus a margin),
         // the head's stillness at now. Required -- without it the room shakes with every head turn (01.11.); no fallback.
@@ -1904,6 +2049,7 @@ namespace arxr
             {
                 std::fprintf(stderr, "[arxr] RESTART: the runtime hangs in xrDestroySession -- the game restarts itself\n"); std::fflush(stderr);
                 if (const char *xd = ps2xExeDirC()) { std::string f = std::string(xd) + "/ar-restart.flag"; if (FILE *fp = std::fopen(f.c_str(), "w")) std::fclose(fp); }
+                ps2xRestartArranged();   // [artile] started from the tile: a new copy of itself
                 ps2xHardExit(42);
             }
         }
@@ -1924,7 +2070,7 @@ namespace arxr
         else g.roomRefs.clear();
         g.running = false; g.inFrame = false; g.viewsValid = false; g.sstate = XR_SESSION_STATE_UNKNOWN;
         g.queried = false; g.queryTries = 0; g.anchorValid = false; g.locateFails = 0;
-        if (g.layoutStage != 4) { g.layoutStage = 0; g.layoutTries = 0; g.roomReadSec = 0.0; g.roomsTried.clear(); g.nearestDist = 1e9f; g.roomFinal = false; }   // a room read already stays (the fit is frozen in stage space); a new session reads it anew
+        if (g.layoutStage != 4) { g.layoutStage = 0; g.layoutTries = 0; g.noRoomTries = 0; g.roomReadSec = 0.0; g.roomsTried.clear(); g.nearestDist = 1e9f; g.roomFinal = false; }   // a room read already stays (the fit is frozen in stage space); a new session reads it anew
         g.inputOk = false;
         { std::lock_guard<std::mutex> l(g.padMx); g.padLive = false; }
         if (!createSessionObjects())
@@ -1933,6 +2079,7 @@ namespace arxr
             std::fprintf(stderr, "[arxr] new session FAILED -- the game restarts itself\n"); std::fflush(stderr);
             if (const char *xd = ps2xExeDirC()) { std::string f = std::string(xd) + "/ar-restart.flag"; if (FILE *fp = std::fopen(f.c_str(), "w")) std::fclose(fp); }
             if (g.inst) { const XrInstance inst = g.inst; within(6, [inst]() { xrDestroyInstance(inst); }); }   // (with the time limit, like the session above)
+            ps2xRestartArranged();   // [artile] started from the tile: a new copy of itself
             ps2xHardExit(42);
         }
     }

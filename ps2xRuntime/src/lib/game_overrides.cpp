@@ -21,6 +21,7 @@ extern std::atomic<bool> g_ps2xStreamStarted;   // ps2_audio.cpp: the first musi
 extern std::atomic<int> g_ps2xAfsTocsLoaded;    // Kernel/Stubs/CD.cpp [afstoc]: AFS tables of contents read completely
 extern std::atomic<bool> g_ps2xAfsTocBusy;
 extern "C" [[noreturn]] void ps2xHardExit(int code);   // main.cpp [arexit]: ends the process without the DLLs' detach (it hung)
+extern "C" bool ps2xRestartArranged();   // main.cpp [artile]: the start script restarts the game, or a new copy is started here
 extern "C" double ps2xAfsTocStallSec();          // Kernel/Stubs/CD.cpp [afstoc]: seconds the table being read has had no sector
 extern "C" const char *ps2xExeDirC();             // main.cpp
 extern std::atomic<uint32_t> g_ps2ForceSkipFrames;   // [skipforce] countdown poked by the FMV override
@@ -6351,7 +6352,7 @@ namespace
         const char *launcher = std::getenv("AETHER_AR_LAUNCHER");
         std::fprintf(stderr, "[afstoc] the table of contents being read has had no sector for %.0f s -- %s\n", stall, launcher && launcher[0] ? "restarting the game" : "no music in this run (no launcher to restart it)");
         std::fflush(stderr);
-        if (!(launcher && launcher[0])) return;
+        if (!(launcher && launcher[0]) && !ps2xRestartArranged()) return;   // ([artile] started from the tile: a new copy of itself)
         if (const char *xd = ps2xExeDirC())
         {
             const std::string flag = std::string(xd) + "/ar-restart.flag";

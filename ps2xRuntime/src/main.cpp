@@ -569,6 +569,71 @@ extern "C" [[noreturn]] void ps2xHardExit(int code)
 #endif
     std::_Exit(code);
 }
+// [artile] a self-restart (exit 42) needs someone to start the game again. From the AETHER AR window that is
+// ar\start-ar.ps1 (AETHER_AR_LAUNCHER = its live PID); started from the headset's Link library tile there is none, and the
+// game just closed (27.11.). Then it starts a new copy of itself here (same command line and environment; the new copy's
+// [aronce] guard waits for this one to be gone) -- at most twice in a row (PS2X_SELF_RESTARTS), the Codex review's limit
+// against an endless flicker loop. Returns whether someone will start it again.
+// [artile] is the start script that started this game (AETHER_AR_LAUNCHER = its PID) still running?
+extern "C" bool ps2xLauncherAlive()
+{
+#if defined(_WIN32)
+    const char *v = std::getenv("AETHER_AR_LAUNCHER");
+    const DWORD pid = v ? DWORD(std::strtoul(v, nullptr, 10)) : 0u;
+    if (!pid) return false;
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!h) return false;
+    const bool alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT; CloseHandle(h);
+    return alive;
+#else
+    return false;
+#endif
+}
+// [artile] start a program (a whole command line, ANSI) without a window and without waiting for it; true when it started.
+// Not this game's environment for it: PS2X_SELF_RESTARTS / AETHER_AR_LAUNCHER of this run must not carry over.
+extern "C" bool ps2xRunHidden(const char *cmdline)
+{
+#if defined(_WIN32)
+    if (!cmdline || !cmdline[0]) return false;
+    const int n = MultiByteToWideChar(CP_ACP, 0, cmdline, -1, nullptr, 0);
+    std::wstring w(size_t(n > 0 ? n : 1), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, cmdline, -1, w.data(), n);
+    SetEnvironmentVariableA("PS2X_SELF_RESTARTS", nullptr); SetEnvironmentVariableA("AETHER_AR_LAUNCHER", nullptr);
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(nullptr, w.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi);
+    if (ok) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    return ok != FALSE;
+#else
+    (void)cmdline; return false;
+#endif
+}
+extern "C" bool ps2xRestartArranged()
+{
+#if defined(_WIN32)
+    if (ps2xLauncherAlive()) return true;   // the start script restarts it
+    const char *nv = std::getenv("PS2X_SELF_RESTARTS");
+    const int n = nv ? std::atoi(nv) : 0;
+    if (n >= 2)
+    {
+        std::fprintf(stderr, "[artile] the game restarted itself %d times in a row -- not again\n", n); std::fflush(stderr);
+        return false;
+    }
+    const std::string nn = std::to_string(n + 1);
+    SetEnvironmentVariableA("PS2X_SELF_RESTARTS", nn.c_str());
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring cmd = GetCommandLineW();
+    std::wstring dir(exePath); const size_t cut = dir.find_last_of(L"\\/"); if (cut != std::wstring::npos) dir.resize(cut);
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(exePath, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi);
+    if (ok) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    std::fprintf(stderr, "[artile] no start script: %s a new copy of the game (restart %d of 2)\n", ok ? "started" : "could NOT start", n + 1);
+    std::fflush(stderr);
+    return ok != FALSE;
+#else
+    return false;
+#endif
+}
 #if defined(PS2X_HAVE_ARXR)
 extern "C" void ps2xArXrShutdown();   // [arxr] ar_xr.cpp
 #endif
