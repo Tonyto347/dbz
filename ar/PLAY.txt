@@ -49,6 +49,11 @@ If you moved it, press "Change disc..." in the AETHER AR window and pick it agai
 Mode (in the AETHER AR window):
   Room    the fighters in your room (uses your Quest's Space Setup room)
   Screen  the whole game on a big floating screen, e.g. for the story mode
+Fighter size (Room mode): a slider, 20 cm to 1.8 m in 12 steps. Up to 30 cm the fight
+  is on your desk, from 40 cm on the floor. Bigger sizes need more room (the line under
+  the slider says how much). Moves, beams and flying grow with the fighters.
+  While playing, a change applies at once -- or in the headset: hold Menu and push
+  the right stick up (bigger) or down (smaller).
 Options > Quick start: no logos and no opening movie, straight to New Game / Continue.
 Off: the intro plays. First start: New Game, then Yes to "create a save file" -- after
 that, Continue loads your progress.

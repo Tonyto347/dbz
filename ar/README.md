@@ -167,6 +167,12 @@ or Air Link). The game appears in the headset by itself; it waits up to 5 minute
 
 - **Mode**: *Room* (the fighters in your room) or *Screen* (the whole game on a big floating screen, e.g. for the
   story mode).
+- **Fighter size** (Room mode): a slider from 20 cm (the classic) to 1.8 m (life-size), in 12 steps: 20, 25 and 30 cm
+  fight on your desk; 40, 50, 60, 75 and 90 cm, 1.05, 1.2, 1.5 and 1.8 m on the floor. Everything grows together --
+  moves, beams, knockback, flying -- so fights play the same at every size; the line under the slider says how much
+  room a size wants. **Live:** while the game runs, a change applies at once -- or, in the headset, hold **Menu** and
+  push the **right stick up** (bigger) or **down** (smaller), one step per push. No restart; the slider follows a size
+  chosen in the headset.
 - **Room**: the Quest's own room from Space Setup (automatic).
 - **Turn the Quest boundary off while playing**: needs USB debugging on the Quest (developer mode). Without it the
   game still runs.
@@ -202,6 +208,7 @@ the AETHER AR window).
 | Menu button (left) | START | Pause; hold 3 seconds without grips or triggers to update Space Setup |
 | Menu + both triggers (hold 3 s) | -- | Quit the game from the headset (Quest menu > Quit works too) |
 | Both grips + Menu | L2 + R2 + START | Switch between Room and Screen mode |
+| Menu + right stick up / down | -- | Fighters one size bigger / smaller (Room mode), at once |
 | Select | Not mapped | Quest controllers have no separate Select button |
 
 In combat, the game assigns the Cross / Circle / Square / Triangle actions according to the selected
@@ -250,7 +257,8 @@ about what happened.
 
 ## Known limits
 
-- The fighters are 20 cm tall; other sizes may come in a later version.
+- The big sizes need a big room: at 1.2 m about 6 x 6 m of clear floor, at 1.8 m about 9 x 9 m. In a smaller room the
+  fighters still fight, but keep hitting the walls.
 - Parts of the arena the game only draws for its own camera (some sky, distant scenery) are not in your room.
 - Air Link depends on your Wi-Fi. For Quest camera recordings, use Air Link; USB recording remains a known issue.
 - Only the USA release is supported.

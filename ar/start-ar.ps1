@@ -5,15 +5,30 @@
 # the room source, boundary, quick start.
 # What it is doing goes to ar\status.txt (one line; the AETHER AR window shows it -- this script runs minimized), and
 # whatever needs the player goes into a message box, never only into this window (release audit 31.10.).
-param([switch]$Screen)
+param([switch]$Screen, [switch]$ScanNow)   # -ScanNow: the room scan even when its option is off ([artile] the game's "change room" from a tile start)
 $ErrorActionPreference = 'Continue'   # adb notes on stderr must not end the script
 $ar = $PSScriptRoot
 $root = Split-Path -Parent $ar
 $env:ADB_MDNS = '0'   # no mDNS in an adb server started here: no Windows Firewall question (see AetherAR.ps1)
 $statusFile = Join-Path $ar 'status.txt'
+# [arstartlog] everything this script says goes to ar\logs\start-ar.log (the previous run: start-ar.prev.log). It runs in
+# a hidden console, and 27.11. a Start ended within half a minute without a word and without the game -- nothing was
+# left to show where. Errors are written there too.
+try {
+    $logDir = Join-Path $ar 'logs'
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $startLog = Join-Path $logDir 'start-ar.log'
+    if (Test-Path -LiteralPath $startLog) { Move-Item -LiteralPath $startLog -Destination (Join-Path $logDir 'start-ar.prev.log') -Force -ErrorAction SilentlyContinue }
+    Start-Transcript -LiteralPath $startLog -Force | Out-Null
+    Write-Host "[start-ar] started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), PID $PID, args: $($args -join ' ') screen=$Screen"
+} catch { }
+trap { Write-Host "[start-ar] ERROR: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())"; continue }
 # (not "closing this ends the game": the game is a window of its own -- release audit 31.10.)
 $Host.UI.RawUI.WindowTitle = 'AETHER AR -- start script (use Stop in the AETHER AR window)'
-function Status($m) { Write-Host "[start-ar] $m"; try { [IO.File]::WriteAllText($statusFile, $m) } catch { } }
+function Status($m) {
+    Write-Host "[start-ar] $(Get-Date -Format 'HH:mm:ss') $m"
+    try { [IO.File]::WriteAllText($statusFile, $m) } catch { Write-Host "[start-ar] could not write the status line: $($_.Exception.Message)" }
+}
 function Tell($m, $icon = 'Information') {
     Status $m
     Add-Type -AssemblyName System.Windows.Forms
@@ -116,6 +131,34 @@ function Wait-Headset([int]$tries) {
 # the app 2 s after it opens (23.11.), so the app itself is no sign. The game then reads the fresh room over Link.
 $scanFirst = [bool](Opt 'scanBeforePlay' $true)
 $scanApk = Join-Path $ar 'roomscan\aether-roomscan.apk'
+# [arlinkback] the scan has to end Link (Space Setup is an app of its own), and nothing told the player to turn Link on
+# again: 27.11. the game sat "waiting for Link" for two minutes after a finished scan, and it looked like a connection
+# problem. So, once the scan is done: Link's own connect screen is opened in the headset (the action the Quest's
+# Quick Settings use, com.meta.link.MANAGE_LINK_CONNECTION -- seen in its log 27.11.), Link's streaming is waited for
+# 20 s, and if it does not come the window says plainly to turn Link on. A Quest that refuses the action: the same plain
+# message -- never worse than before.
+function Link-Streaming {
+    # Link's streaming part runs (not only its service): the new client process, or the old one (before 31.10.)
+    $p = Adb @('shell', 'pidof com.meta.pclinkservice.server:xrstreaming com.oculus.xrstreamingclient') 3000
+    return [bool]("$p".Trim())
+}
+function Resume-Link {
+    if (Link-Streaming) { Write-Host '[start-ar] Link is streaming already'; return }
+    $opened = $false
+    foreach ($cmd in @('am start -a com.meta.link.MANAGE_LINK_CONNECTION -p com.meta.pclinkservice.server',
+                       'am start -n com.meta.pclinkservice.server/com.meta.linkservice.disco.ui.LinkActivity')) {
+        $r = "$(Adb @('shell', $cmd) 6000)"
+        Write-Host "[start-ar] Link connect screen ($cmd): $($r -replace '\s+', ' ')"
+        if ($r -match 'Starting:' -and $r -notmatch 'Error|does not exist|Exception|Permission Denial') { $opened = $true; break }
+    }
+    if ($opened) { Status 'Room scan done -- Link opens in the headset now. If it asks, choose Launch (or Continue) there.' }
+    for ($i = 0; $i -lt 10; $i++) {
+        Start-Sleep 2
+        if (Link-Streaming) { Write-Host "[start-ar] Link is back after the scan ($(2 * ($i + 1)) s)"; return }
+    }
+    Write-Host "[start-ar] Link did not come back by itself within 20 s (connect screen $(if ($opened) { 'opened' } else { 'could not be opened' }))"
+    Status 'Room scan done -- now turn Link back on in the headset: Quick Settings > Link (or Air Link). The game starts when Link is on.'
+}
 function Run-RoomScan {
     $pkg = 'com.aether.roomscan'
     if (-not ((Adb @('shell', "pm list packages $pkg")) -match "package:$pkg")) {
@@ -127,7 +170,7 @@ function Run-RoomScan {
     $null = Adb @('shell', "pm grant $pkg com.oculus.permission.USE_SCENE")   # (a runtime permission: given here, no prompt in the headset)
     $null = Adb @('logcat', '-c')
     $null = Adb @('shell', "am start -n $pkg/android.app.NativeActivity")
-    Status 'Room scan: put the headset on -- Space Setup opens by itself. Scan the room you are in and finish it. (Link stops while it runs: turn it on again afterwards.)'
+    Status 'Room scan: put the headset on -- Space Setup opens by itself. Scan the room you are in and finish it. (Link stops while it runs; AETHER opens it again when the scan is done.)'
     $t0 = Get-Date; $started = $false
     while (((Get-Date) - $t0).TotalMinutes -lt 15) {
         Start-Sleep 2
@@ -135,13 +178,14 @@ function Run-RoomScan {
         # so it is read every 2 s from the clear above)
         $log = "$(Adb @('logcat', '-d', '-e', 'Broadcast Signal roomCapture|AetherRoomScan|RESULT ') 5000)"
         if ($log -match 'Broadcast Signal roomCaptureStarted') { if (-not $started) { Write-Host '[start-ar] room scan: Space Setup is open' }; $started = $true }
-        if ($started -and $log -match 'Broadcast Signal roomCaptureEnded') { Write-Host '[start-ar] room scan: done'; return }
+        if ($started -and $log -match 'Broadcast Signal roomCaptureEnded') { Write-Host '[start-ar] room scan: done'; Resume-Link; return }
         if (-not $started -and $log -match 'RESULT failed ([^\r\n]*)') { Write-Host "[start-ar] room scan: the app says: $($Matches[1]) -- going on with the room the headset has"; return }
         if ($null -eq (Adb @('get-state'))) { Write-Host '[start-ar] room scan: adb lost the headset -- going on'; return }
     }
     Write-Host '[start-ar] room scan: no end within 15 minutes -- going on'
 }
-if ($haveAdb -and $scanFirst -and -not $Screen -and -not $useScan) { Run-RoomScan }
+if ($haveAdb -and ($scanFirst -or $ScanNow) -and -not $Screen -and -not $useScan) { Run-RoomScan }
+elseif ($ScanNow) { Status 'To change the room: in the headset open Settings > Physical space > Space setup and set up the room you are in (AETHER could not reach the headset over USB to open it). The game starts again when Link is on.' }
 Wait-Headset 180
 
 $vars = [ordered]@{
@@ -164,8 +208,17 @@ if ($quickStart) {   # no intro: 8x boot, START (+ CROSS on the movie) tapped th
 if ($useScan) { $vars.PS2X_AR_SCAN = $cfg.roomScan; if ($cfg.roomWallScan -and (Test-Path -LiteralPath $cfg.roomWallScan -PathType Leaf)) { $vars.PS2X_AR_WALLSCAN = $cfg.roomWallScan } }
 else { $vars.PS2X_AR_SCAN = 'none' }
 if ($Screen) { $vars.PS2X_AR_SCREEN = '1' }
+# [arsize] the fighters' size from the AETHER AR window (cm; 20 = the classic desk figure). The game takes game units per
+# metre: a fighter is ~11.8 units tall, so units/m = 1180 / cm. Written with a '.' whatever the PC's language (the game
+# reads it with atof). Room mode only: the screen mode shows the PS2's own picture.
+$fighterCm = 20
+try { $fighterCm = [int](Opt 'fighterSize' 20) } catch { }
+if (@(20, 25, 30, 40, 50, 60, 75, 90, 105, 120, 150, 180) -notcontains $fighterCm) { $fighterCm = 20 }   # (the window's slider steps)
+if (-not $Screen -and $fighterCm -ne 20) {
+    $vars.PS2X_AR_UNITS_PER_M = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', 1180.0 / $fighterCm)
+}
 foreach ($k in @('PS2X_AR_SCAN', 'PS2X_AR_WALLSCAN', 'PS2X_AR_UNITS_PER_M', 'PS2X_AR_SCREEN', 'PS2X_FORCE_SKIP', 'PS2X_AUTOTITLE', 'PS2X_TURBO', 'PS2X_MENU_JUMP', 'PS2X_MENU_AUTO')) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
-Write-Host ("[start-ar] mode: {0}, room: {1}, quick start: {2}, boundary off: {3}" -f $(if ($Screen) { 'screen' } else { 'room' }), $(if ($vars.PS2X_AR_SCAN -ne 'none') { 'detailed scan' } else { 'Quest room' }), $quickStart, $boundaryOff)
+Write-Host ("[start-ar] mode: {0}, room: {1}, quick start: {2}, boundary off: {3}, fighter size: {4} cm" -f $(if ($Screen) { 'screen' } else { 'room' }), $(if ($vars.PS2X_AR_SCAN -ne 'none') { 'detailed scan' } else { 'Quest room' }), $quickStart, $boundaryOff, $fighterCm)
 foreach ($k in $vars.Keys) { Set-Item "Env:$k" $vars[$k] }
 # the game's own PC window small (640 x 360, not 1280 x 720): it opened over the AETHER AR window and hid its status
 # line and Stop (audit 01.11.; the headset's picture does not depend on it). This process only, not in ar.env; a size
@@ -178,6 +231,9 @@ New-Item -ItemType Directory -Force (Join-Path $exeDir 'savedata') | Out-Null
 # and opens paths with narrow fopen, i.e. as ANSI -- non-ASCII profile paths used to be corrupted (31.10.)
 # (no byte-order mark: with Windows' "UTF-8 for worldwide language support" the Default encoding is UTF-8 WITH one, and
 # the runner then read "\xEF\xBB\xBFPS2X_ELF" -- review 31.10.)
+# [artile] where adb is, for a game started from the headset's tile (no start script): its "change room" opens the AETHER
+# Room Scan on the headset with it
+if ($adb) { $vars.AETHER_ADB = $adb }
 $envEnc = [Text.Encoding]::Default; if ($envEnc.CodePage -eq 65001) { $envEnc = New-Object Text.UTF8Encoding($false) }
 [IO.File]::WriteAllLines((Join-Path $exeDir 'savedata\ar.env'), [string[]]@($vars.Keys | ForEach-Object { "$_=$($vars[$_])" }), $envEnc)
 # this process only, not in $vars / ar.env: the game shows its own error box unless this PID is a live process, i.e.
@@ -186,6 +242,8 @@ $env:AETHER_AR_LAUNCHER = "$PID"
 
 $flag = Join-Path $exeDir 'ar-restart.flag'; $rescan = Join-Path $exeDir 'ar-rescan.flag'; $ready = Join-Path $exeDir 'ar-layout.ready'
 $errFile = Join-Path $exeDir 'ar-error.txt'; $gameStatus = Join-Path $exeDir 'ar-status.txt'
+# [arresize] a size request / report left by an earlier run: gone (this run starts at the window's size)
+Remove-Item (Join-Path $exeDir 'ar-size.request'), (Join-Path $exeDir 'ar-size.current') -ErrorAction SilentlyContinue
 try {
     for ($run = 1; $run -le 20; $run++) {
         Remove-Item $flag, $rescan, $ready, $errFile, $gameStatus -ErrorAction SilentlyContinue
@@ -238,7 +296,13 @@ try {
             exit 0
         }
         if (Test-Path $rescan) {
-            # the in-game "read the room again" (menu button held 3 s): the room is read at every start
+            # the in-game "read the room again" (menu button held 3 s): [artile] the room scan right here, Link back, the game
+            # again with the new room -- the same as a start from the headset's tile does it. Without adb: said, as before.
+            if ($haveAdb -and -not $useScan) {
+                Status 'Changing the room: the room scan opens in the headset -- scan the room you are in and finish it.'
+                Run-RoomScan
+                Start-Sleep 3; continue
+            }
             Tell "To change the room: in the headset open Settings > Physical space > Space setup and update this room. Then press Start in the AETHER AR window -- the game reads it anew."
             exit 0
         }

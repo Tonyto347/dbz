@@ -294,7 +294,53 @@ $roomLine = Label "Uses your Quest's Space Setup room." 162 68 524 22 9 $false $
 # the detailed scan needs the developer's own room-scan app: only with AETHER_DEV=1 (release audit 31.10.); for a player
 # a drop-down with one entry was a question with nothing to decide (audit 01.11.) -- one plain line instead
 if ($devMode) { $roomLine.Visible = $false } else { $srcLabel.Visible = $false; $src.Visible = $false; $src.Items.RemoveAt(1) }
-$yb = $(if ($devMode) { 110 } else { 96 })
+# [arsize] the fighters' size: plain names with the height and where the fight goes; the line under it says how much room
+# that size wants (ar\start-ar.ps1 turns it into the game's scale: one uniform scale, so moves, beams and flight stay in
+# proportion). 27.11.: a slider with finer steps in between (the game's kSizesCm, the same order); 20-30 cm fight on a
+# desk, 40 cm and up on the floor.
+$script:sizeCm = @(20, 25, 30, 40, 50, 60, 75, 90, 105, 120, 150, 180)
+function Size-Cm { return $script:sizeCm[[Math]::Max(0, [Math]::Min($script:sizeCm.Count - 1, $size.Value))] }
+# "60 cm", "1.2 m" -- and where it fights
+function Size-Name([int]$cm = (Size-Cm)) {
+    $h = $(if ($cm -lt 100) { "$cm cm" } else { [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##} m', $cm / 100.0) })
+    $tag = $(if ($cm -eq 20) { ' (classic)' } elseif ($cm -eq 180) { ' (life-size)' } else { '' })
+    return "$h$tag -- $(if ($cm -le 30) { 'on your desk' } else { 'on the floor' })"
+}
+# how much room the size wants (clear floor about 5 x the fighters' height, as the start points and the moves need)
+function Size-Hint([int]$cm = (Size-Cm)) {
+    if ($cm -eq 20) { return 'The classic AETHER size. Fights on your desk or table -- about 1 m of free desk is plenty.' }
+    if ($cm -le 30) { return 'A bit bigger, still on your desk or table. Wants a desk about 1.2 m wide.' }
+    $side = [Math]::Round($cm * 5 / 100.0 * 2) / 2   # (to half a metre)
+    $sideTxt = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.#}', $side)
+    $t = "Fights on the floor. Wants about $sideTxt x $sideTxt m of clear floor."
+    if ($cm -ge 105) { $t += ' Smaller rooms work, but the fighters hit the walls a lot.' }
+    return $t
+}
+$ys = $(if ($devMode) { 110 } else { 98 })
+$sizeLabel = Label 'Fighter size' 26 ($ys + 2) 130 24 10 $false $null $pPlay
+# the size now, big and plain, under the name
+$sizeValue = Label '' 26 ($ys + 26) 132 22 10 $true $orange $pPlay
+$size = New-Object System.Windows.Forms.TrackBar
+$size.Location = New-Object System.Drawing.Point(160, ($ys - 4)); $size.Size = New-Object System.Drawing.Size(526, 45)
+$size.Minimum = 0; $size.Maximum = $script:sizeCm.Count - 1; $size.SmallChange = 1; $size.LargeChange = 1
+$size.TickFrequency = 1; $size.TickStyle = 'BottomRight'; $size.BackColor = $dark
+$pPlay.Controls.Add($size)
+# (no mouse wheel: scrolling the window over the slider changed the size -- a live resize while playing)
+$size.Add_MouseWheel({ param($s, $e) if ($e -is [System.Windows.Forms.HandledMouseEventArgs]) { $e.Handled = $true } })
+# the slider's ends and the desk / floor change, under it
+Label 'smaller' 166 ($ys + 42) 80 18 8 $false $silver $pPlay | Out-Null
+Label 'bigger' 636 ($ys + 42) 50 18 8 $false $silver $pPlay | Out-Null
+$sizeLine = Label '' 162 ($ys + 62) 524 36 9 $false $silver $pPlay
+$sizeTip = New-Object System.Windows.Forms.ToolTip; $sizeTip.AutoPopDelay = 20000
+$sizeTip.SetToolTip($size, 'How tall Goku and the others stand in your room, from 20 cm to 1.8 m. Everything grows together -- moves, beams and flying -- so fights play the same at every size. While the game runs, a change applies at once (no restart). In the headset: hold Menu and push the right stick up (bigger) or down (smaller).')
+function Update-SizeLine {
+    $sizeValue.Text = (Size-Name).Split(' ')[0] + ' ' + (Size-Name).Split(' ')[1]
+    if ($mode.SelectedIndex -eq 1) { $sizeLine.Text = 'Screen mode shows the game on a floating screen -- the fighter size only applies to Room mode.'; $size.Enabled = $false; $sizeLine.ForeColor = $silver; return }
+    $size.Enabled = $true
+    $sizeLine.Text = "$(Size-Name). $(Size-Hint)"
+    $sizeLine.ForeColor = $(if ((Size-Cm) -ge 105) { $orange } else { $silver })   # (the big sizes: a warning colour)
+}
+$yb = $ys + 104
 $start = Button 'Start' 26 $yb 200 48 $true $pPlay
 $restart = Button 'Restart' 240 $yb 150 48 $false $pPlay
 $stop = Button 'Stop' 404 $yb 120 48 $false $pPlay
@@ -310,6 +356,7 @@ Label 'How to play' 12 8 300 20 10 $true $orange $howBox | Out-Null
 $howText = Label '' 12 30 638 100 10 $false $white $howBox
 function HowTo-Text {
     $three = $(if ($mode.SelectedIndex -eq 1) { '3. The game shows on a big screen floating in front of you -- no room needed.' }
+              elseif ((Size-Cm) -gt 30) { '3. The fight starts on the floor by itself -- look around for it. To move it: point a controller at a spot (cyan ring = OK, red = not here) and pull the trigger; in a fight, press both sticks in first.' }
               else { '3. The fight starts on your desk or table by itself -- look around for it. To move it: point a controller at a spot (cyan ring = OK, red = not here) and pull the trigger; in a fight, press both sticks in first.' })
     return ("1. Press Start, then put the headset on and turn on Link in it (Quick Settings > Link, or Air Link). The game appears by itself. Headset already on? Press Start from Link's desktop view.",
             '2. After about 25 s of logos: menus = left stick + A, B = back. The trigger does not select.',
@@ -360,12 +407,44 @@ $bound.Checked = [bool](Opt $c 'boundaryOff' $true); $quick.Checked = [bool](Opt
 $edgeFix.Checked = [bool](Opt $c 'linkEdgeFix' $true)
 $rateFix.Checked = [bool](Opt $c 'linkRateFix' $true)
 $scanFirst.Checked = [bool](Opt $c 'scanBeforePlay' $true)
+$size.Value = [Math]::Max(0, [Array]::IndexOf($script:sizeCm, [int](Opt $c 'fighterSize' 20)))   # [arsize] (unknown value: 20 cm)
 $script:pendingRestart = $false
 function Save-Settings {
     Set-Cfg @{ mode = @('room', 'screen')[$mode.SelectedIndex]
-               roomSource = @('quest', 'scan')[$src.SelectedIndex]; boundaryOff = $bound.Checked; quickStart = $quick.Checked; linkEdgeFix = $edgeFix.Checked; linkRateFix = $rateFix.Checked; scanBeforePlay = $scanFirst.Checked }
+               roomSource = @('quest', 'scan')[$src.SelectedIndex]; boundaryOff = $bound.Checked; quickStart = $quick.Checked; linkEdgeFix = $edgeFix.Checked; linkRateFix = $rateFix.Checked; scanBeforePlay = $scanFirst.Checked
+               fighterSize = (Size-Cm) }
+    Update-SizeLine
     $src.Enabled = $mode.SelectedIndex -eq 0
     $roomLine.Text = $(if ($mode.SelectedIndex -eq 0) { "Uses your Quest's Space Setup room." } else { 'No room needed: the whole game on a big floating screen.' })
+    Update-ArEnv
+}
+# [artile] a game started from the headset's Link library tile has no start script: it reads savedata\ar.env, which only
+# the start script wrote -- so a setting changed here reached a tile start only after the next Start from this window
+# (27.11.). Every change now writes it here too, the same keys as ar\start-ar.ps1 (keep the two in step).
+function Update-ArEnv {
+    try {
+        $c = Read-Cfg
+        if (-not $c -or -not $c.iso) { return }   # (not installed yet: nothing to start)
+        $exeDir = Split-Path $exe
+        if (-not (Test-Path -LiteralPath $exeDir)) { return }
+        $v = [ordered]@{
+            PS2X_ELF = (Join-Path $root 'games\bt3\work\SLUS_216.78'); PS2X_CD_IMAGE = $c.iso
+            PS2X_SEAMVK = '1'; PS2X_VK_NATIVE = '1'; PS2X_SEAMVK_SCALE = '3'
+            PS2X_ASYNC_KICK = '0'; PS2X_SEAMVK_GPUDECODE_MIN = '65536'
+            PS2X_AR_XR = '1'; PS2X_AUDIO_DEVICE = 'Oculus Virtual Audio'
+        }
+        if ($quick.Checked) { $v.PS2X_AUTOTITLE = '2'; $v.PS2X_TURBO = '8' }
+        $v.PS2X_AR_SCAN = 'none'
+        if ($mode.SelectedIndex -eq 1) { $v.PS2X_AR_SCREEN = '1' }
+        $cm = Size-Cm
+        if ($mode.SelectedIndex -eq 0 -and $cm -ne 20) { $v.PS2X_AR_UNITS_PER_M = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', 1180.0 / $cm) }
+        $adbPath = $(if ($c.adb -and (Test-Path -LiteralPath $c.adb)) { $c.adb } else { $p = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'; if (Test-Path -LiteralPath $p) { $p } else { '' } })
+        if ($adbPath) { $v.AETHER_ADB = $adbPath }
+        New-Item -ItemType Directory -Force -Path (Join-Path $exeDir 'savedata') | Out-Null
+        # (the same bytes as start-ar.ps1: the runner reads them as ANSI, no byte-order mark)
+        $enc = [Text.Encoding]::Default; if ($enc.CodePage -eq 65001) { $enc = New-Object Text.UTF8Encoding($false) }
+        [IO.File]::WriteAllLines((Join-Path $exeDir 'savedata\ar.env'), [string[]]@($v.Keys | ForEach-Object { "$_=$($v[$_])" }), $enc)
+    } catch { }
 }
 # a change while the game runs counts at the next start: said, and Restart lit (audit 01.11.)
 function Setting-Changed {
@@ -375,6 +454,39 @@ function Setting-Changed {
     if (Is-Active) { $script:pendingRestart = $true; Update-Status }
 }
 foreach ($ctl in @($mode, $src)) { $ctl.Add_SelectedIndexChanged({ Setting-Changed }) }
+# [arresize] the fighter size changes LIVE while the game runs: the window leaves the size in ar-size.request next to the
+# game, and the game rebuilds the room at the new size (no restart, no new headset session). Not running: kept for the
+# next Start as before. The other way round: a size chosen in the headset (Menu + right stick) comes back in
+# ar-size.current, and the list follows (Sync-SizeFromGame) -- so the next Start keeps it too.
+$script:syncingSize = $false
+$size.Add_ValueChanged({
+    if ($script:syncingSize) { return }
+    Save-Settings; Update-HowTo
+    if ((Is-Active) -and $mode.SelectedIndex -eq 0) {
+        $cm = Size-Cm
+        try {
+            [IO.File]::WriteAllText((Join-Path (Split-Path $exe) 'ar-size.request'), "$cm")
+            $sizeLine.Text = "Sent to the game: the fighters change to $(Size-Name) in a moment -- no restart needed."
+            $sizeLine.ForeColor = $green
+        } catch { $sizeLine.Text = "Could not send the size to the game ($($_.Exception.Message)) -- press Restart instead." }
+    }
+    Update-Layout
+})
+function Sync-SizeFromGame {
+    $cur = Join-Path (Split-Path $exe) 'ar-size.current'
+    if (-not (Test-Path -LiteralPath $cur)) { return }
+    $cm = 0
+    try { $cm = [int]((Get-Content -LiteralPath $cur -Raw).Trim()) } catch { }
+    Remove-Item -LiteralPath $cur -ErrorAction SilentlyContinue
+    $i = [Array]::IndexOf($script:sizeCm, $cm)
+    if ($i -lt 0) { return }
+    if ($size.Value -ne $i) {
+        $script:syncingSize = $true
+        try { $size.Value = $i; Save-Settings; Update-HowTo } finally { $script:syncingSize = $false }
+    }
+    $sizeLine.Text = "The game now runs at $(Size-Name)."
+    $sizeLine.ForeColor = $green
+}
 foreach ($ctl in @($bound, $quick, $scanFirst)) { $ctl.Add_CheckedChanged({ Setting-Changed }) }
 
 # ---- the Link passthrough edge fix (ar\shortcuts.ps1 has the why). Testers saw a black, slightly offset shadow behind
@@ -602,7 +714,7 @@ function Save-Report {
     $rr = Rate-State   # ([linkrate] smooth Link over the cable, 1.0.16: the same fields)
     $rateRaw = $(if ($rr) { "Link bitrate variable (user): $(if ($null -eq $rr.Value) { 'not set' } else { "'$($rr.Value)'" }); set by AETHER AR: $(if ($rr.SetAt) { $rr.SetAt.ToString('o') } else { 'no' }); restart tried: $($rr.Tried)" } else { 'Link bitrate variable: cannot be read' })
     $lines = @("AETHER AR $version", "Report made $(Get-Date -Format 'yyyy-MM-dd HH:mm')", "Windows: $os", "OpenXR runtime: $(OpenXR-Runtime)",
-               $lblDisc.Text, $lblLink.Text, $lblEdge.Text, $edgeRaw, $rateRaw, $hs.Text, "Status: $($runState.Text)", "Mode: $($mode.Text)", "Quick start: $($quick.Checked)", "Boundary off: $($bound.Checked)", "Edge fix option: $($edgeFix.Checked)", "Smooth Link option: $($rateFix.Checked)")
+               $lblDisc.Text, $lblLink.Text, $lblEdge.Text, $edgeRaw, $rateRaw, $hs.Text, "Status: $($runState.Text)", "Mode: $($mode.Text)", "Quick start: $($quick.Checked)", "Fighter size: $(Size-Name)", "Boundary off: $($bound.Checked)", "Edge fix option: $($edgeFix.Checked)", "Smooth Link option: $($rateFix.Checked)")
     [IO.File]::WriteAllText((Join-Path $stage 'window.txt'), (($lines -join "`r`n") + "`r`n"))
     # [report] the PC around the game (1.0.15: a crash on other graphics cards could not be told apart without them):
     # graphics cards + drivers, processor, memory, the crashes Windows recorded for the game, the headset model and Link's
@@ -810,6 +922,7 @@ function Update-Layout {
     foreach ($r in $rows) { $r[0].Visible = $r[1]; if ($r[1]) { $r[0].Top = $y; $y += $r[0].Height } }
 }
 function Do-Tick {
+    Sync-SizeFromGame   # [arresize] a size chosen in the headset: the list follows
     Update-Status
     Update-Install
     if (Installed) { Update-Ready }
