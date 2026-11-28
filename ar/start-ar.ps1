@@ -53,8 +53,12 @@ $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
 function Opt($name, $default) { if ($cfg.PSObject.Properties.Name -contains $name -and $null -ne $cfg.$name -and "$($cfg.$name)" -ne '') { return $cfg.$name }; return $default }
 if (-not $Screen -and (Opt 'mode' 'room') -eq 'screen') { $Screen = $true }   # (an old config's 'portal' = the room mode)
 $quickStart = [bool](Opt 'quickStart' $true)
-$boundaryOff = [bool](Opt 'boundaryOff' $true)
+$boundaryOff = [bool](Opt 'boundaryOff' $false)
 $useScan = (Opt 'roomSource' 'quest') -eq 'scan'
+# [aroutdoor] Outdoor mode: no Space Setup room -- the game makes a play area of its own on the Quest's floor. The Quest's
+# boundary is never paused in this mode (the player walks around in the open; the play area's edges are not a boundary)
+$outdoor = (-not $Screen) -and (Opt 'mode' 'room') -eq 'outdoor'
+if ($outdoor) { $boundaryOff = $false; $useScan = $false }
 $exeDir = Join-Path $root 'build\ps2xRuntime'
 $exe = Join-Path $exeDir 'ps2EntryRunner.exe'
 $elf = Join-Path $root 'games\bt3\work\SLUS_216.78'
@@ -184,7 +188,7 @@ function Run-RoomScan {
     }
     Write-Host '[start-ar] room scan: no end within 15 minutes -- going on'
 }
-if ($haveAdb -and ($scanFirst -or $ScanNow) -and -not $Screen -and -not $useScan) { Run-RoomScan }
+if ($haveAdb -and ($scanFirst -or $ScanNow) -and -not $Screen -and -not $useScan -and -not $outdoor) { Run-RoomScan }
 elseif ($ScanNow) { Status 'To change the room: in the headset open Settings > Physical space > Space setup and set up the room you are in (AETHER could not reach the headset over USB to open it). The game starts again when Link is on.' }
 Wait-Headset 180
 
@@ -208,6 +212,7 @@ if ($quickStart) {   # no intro: 8x boot, START (+ CROSS on the movie) tapped th
 if ($useScan) { $vars.PS2X_AR_SCAN = $cfg.roomScan; if ($cfg.roomWallScan -and (Test-Path -LiteralPath $cfg.roomWallScan -PathType Leaf)) { $vars.PS2X_AR_WALLSCAN = $cfg.roomWallScan } }
 else { $vars.PS2X_AR_SCAN = 'none' }
 if ($Screen) { $vars.PS2X_AR_SCREEN = '1' }
+if ($outdoor) { $vars.PS2X_AR_OUTDOOR = '1' }
 # [arsize] the fighters' size from the AETHER AR window (cm; 20 = the classic desk figure). The game takes game units per
 # metre: a fighter is ~11.8 units tall, so units/m = 1180 / cm. Written with a '.' whatever the PC's language (the game
 # reads it with atof). Room mode only: the screen mode shows the PS2's own picture.
@@ -217,8 +222,8 @@ if (@(20, 25, 30, 40, 50, 60, 75, 90, 105, 120, 150, 180) -notcontains $fighterC
 if (-not $Screen -and $fighterCm -ne 20) {
     $vars.PS2X_AR_UNITS_PER_M = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', 1180.0 / $fighterCm)
 }
-foreach ($k in @('PS2X_AR_SCAN', 'PS2X_AR_WALLSCAN', 'PS2X_AR_UNITS_PER_M', 'PS2X_AR_SCREEN', 'PS2X_FORCE_SKIP', 'PS2X_AUTOTITLE', 'PS2X_TURBO', 'PS2X_MENU_JUMP', 'PS2X_MENU_AUTO')) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
-Write-Host ("[start-ar] mode: {0}, room: {1}, quick start: {2}, boundary off: {3}, fighter size: {4} cm" -f $(if ($Screen) { 'screen' } else { 'room' }), $(if ($vars.PS2X_AR_SCAN -ne 'none') { 'detailed scan' } else { 'Quest room' }), $quickStart, $boundaryOff, $fighterCm)
+foreach ($k in @('PS2X_AR_SCAN', 'PS2X_AR_WALLSCAN', 'PS2X_AR_UNITS_PER_M', 'PS2X_AR_SCREEN', 'PS2X_AR_OUTDOOR', 'PS2X_FORCE_SKIP', 'PS2X_AUTOTITLE', 'PS2X_TURBO', 'PS2X_MENU_JUMP', 'PS2X_MENU_AUTO')) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+Write-Host ("[start-ar] mode: {0}, room: {1}, quick start: {2}, boundary off: {3}, fighter size: {4} cm" -f $(if ($Screen) { 'screen' } elseif ($outdoor) { 'outdoor' } else { 'room' }), $(if ($outdoor) { 'play area (no room)' } elseif ($vars.PS2X_AR_SCAN -ne 'none') { 'detailed scan' } else { 'Quest room' }), $quickStart, $boundaryOff, $fighterCm)
 foreach ($k in $vars.Keys) { Set-Item "Env:$k" $vars[$k] }
 # the game's own PC window small (640 x 360, not 1280 x 720): it opened over the AETHER AR window and hid its status
 # line and Stop (audit 01.11.; the headset's picture does not depend on it). This process only, not in ar.env; a size

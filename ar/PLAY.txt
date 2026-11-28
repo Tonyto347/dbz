@@ -49,6 +49,9 @@ If you moved it, press "Change disc..." in the AETHER AR window and pick it agai
 Mode (in the AETHER AR window):
   Room    the fighters in your room (uses your Quest's Space Setup room)
   Screen  the whole game on a big floating screen, e.g. for the story mode
+  Outdoor a play area on the ground in front of you, no room needed (yard, garage,
+          park). Set up a Quest boundary where you play first. The boundary always
+          stays on. Hold Menu for 3 s to move the play area in front of you.
 Fighter size (Room mode): a slider, 20 cm to 1.8 m in 12 steps. Up to 30 cm the fight
   is on your desk, from 40 cm on the floor. Bigger sizes need more room (the line under
   the slider says how much). Moves, beams and flying grow with the fighters.
@@ -161,7 +164,8 @@ OPTIONAL: DEVELOPER MODE
 ------------------------
 
 You do not need this to play. It only adds two extras in the AETHER AR window:
-  - "Turn the Quest boundary off while playing" (under Options), and
+  - "Turn the Quest boundary off while playing" (under Options; off unless you tick it --
+    with it ticked the Quest no longer warns you before you walk into walls), and
   - the headset details line (worn or asleep, Link running, battery).
 
 To use them:

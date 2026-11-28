@@ -287,7 +287,8 @@ $changeDisc.Add_Click({ $p = Pick-Iso; if ($p -and (Use-Iso $p)) { $script:discT
 $pPlay = Row 380
 $playHead = Label 'Play' 24 6 660 24 12 $true $null $pPlay
 Label 'Mode' 26 40 120 24 10 $false $null $pPlay | Out-Null
-$mode = Combo @('Room -- the fighters in your room', 'Screen -- the game on a big floating screen') 160 38 526 $pPlay
+# [aroutdoor] Outdoor: no Space Setup room -- the game makes a play area in front of the player (yard, garage, park)
+$mode = Combo @('Room -- the fighters in your room', 'Screen -- the game on a big floating screen', 'Outdoor -- a play area in front of you, no room needed') 160 38 526 $pPlay
 $srcLabel = Label 'Room' 26 74 120 24 10 $false $null $pPlay
 $src = Combo @('Quest room (Space Setup, automatic)', 'Detailed scan (AETHER Room Scan)') 160 72 526 $pPlay
 $roomLine = Label "Uses your Quest's Space Setup room." 162 68 524 22 9 $false $silver $pPlay
@@ -304,10 +305,15 @@ function Size-Cm { return $script:sizeCm[[Math]::Max(0, [Math]::Min($script:size
 function Size-Name([int]$cm = (Size-Cm)) {
     $h = $(if ($cm -lt 100) { "$cm cm" } else { [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##} m', $cm / 100.0) })
     $tag = $(if ($cm -eq 20) { ' (classic)' } elseif ($cm -eq 180) { ' (life-size)' } else { '' })
-    return "$h$tag -- $(if ($cm -le 30) { 'on your desk' } else { 'on the floor' })"
+    return "$h$tag -- $(if ($mode.SelectedIndex -eq 2) { 'on the ground' } elseif ($cm -le 30) { 'on your desk' } else { 'on the floor' })"
 }
 # how much room the size wants (clear floor about 5 x the fighters' height, as the start points and the moves need)
 function Size-Hint([int]$cm = (Size-Cm)) {
+    if ($mode.SelectedIndex -eq 2) {   # [aroutdoor] the game's play area: about 5 x the height, 3 to 10 m (ar_xr.cpp outdoorSide)
+        $side = [Math]::Max(3.0, [Math]::Min(10.0, $cm * 5 / 100.0)); $side = [Math]::Round($side * 2) / 2
+        $sideTxt = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.#}', $side)
+        return "Outdoors the fight gets a play area of about $sideTxt x $sideTxt m in front of you -- clear, flat ground."
+    }
     if ($cm -eq 20) { return 'The classic AETHER size. Fights on your desk or table -- about 1 m of free desk is plenty.' }
     if ($cm -le 30) { return 'A bit bigger, still on your desk or table. Wants a desk about 1.2 m wide.' }
     $side = [Math]::Round($cm * 5 / 100.0 * 2) / 2   # (to half a metre)
@@ -356,6 +362,7 @@ Label 'How to play' 12 8 300 20 10 $true $orange $howBox | Out-Null
 $howText = Label '' 12 30 638 100 10 $false $white $howBox
 function HowTo-Text {
     $three = $(if ($mode.SelectedIndex -eq 1) { '3. The game shows on a big screen floating in front of you -- no room needed.' }
+              elseif ($mode.SelectedIndex -eq 2) { "3. The fight starts on the ground in front of you (the play area). To move the play area: face where you want it and hold Menu for 3 s. The Quest's boundary stays on." }
               elseif ((Size-Cm) -gt 30) { '3. The fight starts on the floor by itself -- look around for it. To move it: point a controller at a spot (cyan ring = OK, red = not here) and pull the trigger; in a fight, press both sticks in first.' }
               else { '3. The fight starts on your desk or table by itself -- look around for it. To move it: point a controller at a spot (cyan ring = OK, red = not here) and pull the trigger; in a fight, press both sticks in first.' })
     return ("1. Press Start, then put the headset on and turn on Link in it (Quick Settings > Link, or Air Link). The game appears by itself. Headset already on? Press Start from Link's desktop view.",
@@ -401,21 +408,21 @@ $optBtn.Add_Click({
 })
 
 $c = Read-Cfg
-$mode.SelectedIndex = $(if ((Opt $c 'mode' 'room') -eq 'screen') { 1 } else { 0 })   # (an old config's 'portal' = room)
+$mode.SelectedIndex = $(switch ((Opt $c 'mode' 'room')) { 'screen' { 1 } 'outdoor' { 2 } default { 0 } })   # (an old config's 'portal' = room)
 $src.SelectedIndex = $(if ($devMode -and (Opt $c 'roomSource' 'quest') -eq 'scan') { 1 } else { 0 })
-$bound.Checked = [bool](Opt $c 'boundaryOff' $true); $quick.Checked = [bool](Opt $c 'quickStart' $true)
+$bound.Checked = [bool](Opt $c 'boundaryOff' $false); $quick.Checked = [bool](Opt $c 'quickStart' $true)
 $edgeFix.Checked = [bool](Opt $c 'linkEdgeFix' $true)
 $rateFix.Checked = [bool](Opt $c 'linkRateFix' $true)
 $scanFirst.Checked = [bool](Opt $c 'scanBeforePlay' $true)
 $size.Value = [Math]::Max(0, [Array]::IndexOf($script:sizeCm, [int](Opt $c 'fighterSize' 20)))   # [arsize] (unknown value: 20 cm)
 $script:pendingRestart = $false
 function Save-Settings {
-    Set-Cfg @{ mode = @('room', 'screen')[$mode.SelectedIndex]
+    Set-Cfg @{ mode = @('room', 'screen', 'outdoor')[$mode.SelectedIndex]
                roomSource = @('quest', 'scan')[$src.SelectedIndex]; boundaryOff = $bound.Checked; quickStart = $quick.Checked; linkEdgeFix = $edgeFix.Checked; linkRateFix = $rateFix.Checked; scanBeforePlay = $scanFirst.Checked
                fighterSize = (Size-Cm) }
     Update-SizeLine
     $src.Enabled = $mode.SelectedIndex -eq 0
-    $roomLine.Text = $(if ($mode.SelectedIndex -eq 0) { "Uses your Quest's Space Setup room." } else { 'No room needed: the whole game on a big floating screen.' })
+    $roomLine.Text = $(if ($mode.SelectedIndex -eq 0) { "Uses your Quest's Space Setup room." } elseif ($mode.SelectedIndex -eq 2) { "No room needed: a play area on the ground in front of you. The Quest's boundary stays on." } else { 'No room needed: the whole game on a big floating screen.' })
     Update-ArEnv
 }
 # [artile] a game started from the headset's Link library tile has no start script: it reads savedata\ar.env, which only
@@ -436,8 +443,9 @@ function Update-ArEnv {
         if ($quick.Checked) { $v.PS2X_AUTOTITLE = '2'; $v.PS2X_TURBO = '8' }
         $v.PS2X_AR_SCAN = 'none'
         if ($mode.SelectedIndex -eq 1) { $v.PS2X_AR_SCREEN = '1' }
+        if ($mode.SelectedIndex -eq 2) { $v.PS2X_AR_OUTDOOR = '1' }
         $cm = Size-Cm
-        if ($mode.SelectedIndex -eq 0 -and $cm -ne 20) { $v.PS2X_AR_UNITS_PER_M = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', 1180.0 / $cm) }
+        if ($mode.SelectedIndex -ne 1 -and $cm -ne 20) { $v.PS2X_AR_UNITS_PER_M = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.##}', 1180.0 / $cm) }
         $adbPath = $(if ($c.adb -and (Test-Path -LiteralPath $c.adb)) { $c.adb } else { $p = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'; if (Test-Path -LiteralPath $p) { $p } else { '' } })
         if ($adbPath) { $v.AETHER_ADB = $adbPath }
         New-Item -ItemType Directory -Force -Path (Join-Path $exeDir 'savedata') | Out-Null
@@ -462,7 +470,7 @@ $script:syncingSize = $false
 $size.Add_ValueChanged({
     if ($script:syncingSize) { return }
     Save-Settings; Update-HowTo
-    if ((Is-Active) -and $mode.SelectedIndex -eq 0) {
+    if ((Is-Active) -and $mode.SelectedIndex -ne 1) {
         $cm = Size-Cm
         try {
             [IO.File]::WriteAllText((Join-Path (Split-Path $exe) 'ar-size.request'), "$cm")

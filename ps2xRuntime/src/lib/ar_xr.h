@@ -66,6 +66,11 @@ void arRoomStepSize(int dir);
 void arRoomRequestSizeCm(int cm);
 // [arlayout] the headset's Space Setup walls / floor / ceiling, room-space triangles (xyz x3 each), added to the scan
 void arRoomAddLayout(const float *roomTris, size_t count);
+// [aroutdoor] the same, for a room somewhere else (Outdoor mode's play area moved): the fight is placed anew in it and
+// both fighters go back to their start points
+void arRoomReplaceLayout(const float *roomTris, size_t count);
+// [arsize] how tall the fighters stand now, in metres
+float arRoomFighterHeightM();
 // [armesh] the headset's own room mesh (Space Setup scan, read over Link), room space like the layout: without a
 // detailed scan (PS2X_AR_SCAN) it is the room -- its flat tops and floor, and the arena's placement surface
 void arRoomAddMesh(const float *roomTris, size_t count);

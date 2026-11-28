@@ -91,6 +91,7 @@ namespace
     // [arlayout] the headset's Space Setup planes (room space), handed over by the XR thread; and the arena centre a
     // rebuild must keep (the spot picked with the controller)
     std::mutex g_layoutMx; std::vector<V3> g_layout; bool g_layoutNew = false;
+    bool g_layoutFresh = false;   // [aroutdoor] under g_layoutMx: the new layout is another place (arRoomReplaceLayout)
     std::vector<V3> g_mesh; bool g_meshNew = false;   // [armesh] under g_layoutMx
     std::vector<float> g_furn;                         // [arfurn] Space Setup furniture boxes (11 floats each), under g_layoutMx
     bool g_haveOriginOverride = false; V3 g_originOverride{ 0, 0, 0 }; bool g_overrideAligned = false; bool g_overridePicked = false;
@@ -2474,6 +2475,17 @@ void arRoomAddLayout(const float *roomTris, size_t count)
     for (size_t i = 0; i < count * 3; ++i) g_layout.push_back({ roomTris[i * 3], roomTris[i * 3 + 1], roomTris[i * 3 + 2] });
     g_layoutNew = true;
 }
+void arRoomReplaceLayout(const float *roomTris, size_t count)
+{
+    {   // (one lock: the collision frame takes the room and its "another place" together)
+        std::lock_guard<std::mutex> l(g_layoutMx);
+        g_layout.clear();
+        for (size_t i = 0; i < count * 3; ++i) g_layout.push_back({ roomTris[i * 3], roomTris[i * 3 + 1], roomTris[i * 3 + 2] });
+        g_layoutNew = true; g_layoutFresh = true;
+    }
+    if (arRoomFightLive() && g_arFighterCount.load(std::memory_order_relaxed) >= 2u) { g_regroup[0].store(true); g_regroup[1].store(true); }
+}
+float arRoomFighterHeightM() { return fighterHeightM(); }
 void arRoomAddFurniture(const float *boxes, size_t count)
 {
     std::lock_guard<std::mutex> l(g_layoutMx);
@@ -2614,7 +2626,8 @@ void arRoomCollisionFrame(uint8_t *rdram)
     {   // [arlayout] new Space Setup planes after the room was built: build it again around the same arena centre.
         // [arplace] a spot picked with the controller: build it again around that spot (the arena's turn is chosen anew)
         bool rebuild = false, meshIn = false;
-        { std::lock_guard<std::mutex> l(g_layoutMx); if (g_layoutNew) { g_layoutNew = false; rebuild = g_room.tried; }
+        bool fresh = false;   // [aroutdoor] the room is another place: the fight is placed anew
+        { std::lock_guard<std::mutex> l(g_layoutMx); if (g_layoutNew) { g_layoutNew = false; rebuild = g_room.tried; fresh = g_layoutFresh && rebuild; } g_layoutFresh = false;
                                                      if (g_meshNew) { g_meshNew = false; meshIn = g_room.tried; rebuild = rebuild || meshIn; } }
         bool picked = false; V3 pickedRoom{ 0, 0, 0 };
         {
@@ -2675,7 +2688,7 @@ void arRoomCollisionFrame(uint8_t *rdram)
             std::lock_guard<std::mutex> l(g_placeMx);
             if (picked) { g_originOverride = pickedRoom; g_haveOriginOverride = true; g_overrideAligned = g_room.aligned; g_overridePicked = true;
                           std::fprintf(stderr, "[arplace] arena centre -> room (%.3f %.3f %.3f) m\n", pickedRoom.x, pickedRoom.y, pickedRoom.z); }
-            else if (placeAnew) { g_haveOriginOverride = false; g_overridePicked = false; }   // [arresize] desk <-> floor: a new place
+            else if (placeAnew || fresh) { g_haveOriginOverride = false; g_overridePicked = false; }   // [arresize] desk <-> floor / [aroutdoor] another place: a new place
             else if (meshIn && !g_overridePicked) g_haveOriginOverride = false;   // [armesh] the room's mesh came: the desk is searched in it
             // (not from the empty first room -- no floor yet, its origin is the frame's 0 --: the first real room picks its
             // own centre, a table or the floor's middle; release audit 31.10.)

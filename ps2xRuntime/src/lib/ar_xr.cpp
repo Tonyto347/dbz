@@ -108,6 +108,16 @@ namespace arxr
             uint32_t roomCount = 0, roomPick = 0;
             // each room is tried once (by its id: the answer's order is not fixed); none holds the player -> the nearest
             std::vector<XrUuidEXT> roomsTried; XrUuidEXT nearestRoom{}; float nearestDist = 1e9f; bool roomFinal = false;
+            // [arroomid] which Space Setup room the game plays in, and every room the headset had when it was read; a new
+            // Link session mid-game asks again (roomCheck*): a room changed meanwhile (Space Setup redone from the Quest
+            // menu while the game ran) restarts the game so it reads the new one
+            std::vector<XrUuidEXT> roomSet; XrUuidEXT roomInUse{}; bool haveRoomInUse = false;
+            XrAsyncRequestIdFB roomCheckQuery = 0; bool roomCheckPending = false, roomCheckGot = false; int roomCheckTries = 0;
+            std::chrono::steady_clock::time_point roomCheckAt{};
+            // [aroutdoor] Outdoor mode: no Space Setup room -- a play area of its own around the player (its floor the Quest's
+            // floor level, its edges invisible walls that keep the fighters in); moved with Menu held 3 s, sized with them
+            bool stageIsFloor = false;   // the STAGE space was made (its y = 0 is the Quest's floor); LOCAL has no floor
+            bool outMove = false; float outC[2] = {}, outF[2] = { 0.0f, -1.0f }, outSide = 0.0f, outH = 0.0f; bool outHave = false;
             // an empty answer is asked again after a pause, not on the very next frame (release review 31.10.); the room
             // read's time limit counts only time the headset is worn and tracked (it survived a new session before)
             std::chrono::steady_clock::time_point layoutRetryAt{}; double roomReadSec = 0.0;
@@ -246,6 +256,16 @@ namespace arxr
             std::memcpy(o, t, sizeof(t));
         }
 
+        // [arroomid] a UUID as text (canonical order), for the log
+        std::string uuidText(const XrUuidEXT &u)
+        {
+            char t[40]; const uint8_t *b = u.data;
+            std::snprintf(t, sizeof(t), "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                          b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+            return t;
+        }
+        bool sameUuid(const XrUuidEXT &a, const XrUuidEXT &b) { return !std::memcmp(&a, &b, sizeof(a)); }
+
         // .NET Guid text ("47fe64e5-0936-22dd-...") -> both byte orders (System.Guid keeps the first three groups
         // little-endian; the canonical order is big-endian): the anchor is asked for under both
         bool uuidFromText(const char *s, uint8_t canon[16], uint8_t dotnet[16])
@@ -281,6 +301,8 @@ namespace arxr
                 std::fprintf(stderr, "[arxr] asking the headset for the scan anchor %s\n", arRoomAnchor());
             g.queried = true;
         }
+        // [aroutdoor] Outdoor mode chosen at the start (placeOutdoorZone below)
+        bool outdoorMode() { static const bool s = [](){ const char *v = std::getenv("PS2X_AR_OUTDOOR"); return v && v[0] == '1'; }(); return s; }
         // ---- [arlayout] Space Setup room -> extra collision triangles (room space)
         void enableLocatable(XrSpace s)
         {
@@ -294,6 +316,7 @@ namespace arxr
         }
         void startLayoutQuery()
         {
+            if (outdoorMode()) return;   // [aroutdoor] no Space Setup room outdoors: the play area instead
             if (!g.haveScene || g.layoutStage != 0 || !g.viewsValid) return;   // placed through whatever room frame the view uses (anchor or not)
             if (std::chrono::steady_clock::now() < g.layoutRetryAt) return;   // (a retry after an empty answer waits)
             static XrSpaceStorageLocationFilterInfoFB loc{ XR_TYPE_SPACE_STORAGE_LOCATION_FILTER_INFO_FB };
@@ -329,6 +352,61 @@ namespace arxr
                 if (++g.reanchorTries >= 5) { g.reanchorPending = false; std::fprintf(stderr, "[aranchor] WARNING new session: the room's anchors cannot be asked for -- the room stays where it was and can sit off the real walls (press Stop, then Start, to read it anew)\n"); }
             }
         }
+        const char *stamp();   // below (the log's clock time)
+        // [arroomid] a new Link session mid-game: which rooms does the headset hold now? (compared in roomCheckResults)
+        void startRoomCheck()
+        {
+            if (!g.roomCheckPending || g.roomCheckQuery || !g.haveScene || !g.querySpaces || !g.viewsValid || std::chrono::steady_clock::now() < g.roomCheckAt) return;
+            static XrSpaceStorageLocationFilterInfoFB loc{ XR_TYPE_SPACE_STORAGE_LOCATION_FILTER_INFO_FB };
+            loc.location = XR_SPACE_STORAGE_LOCATION_LOCAL_FB;
+            static XrSpaceComponentFilterInfoFB filter{ XR_TYPE_SPACE_COMPONENT_FILTER_INFO_FB };
+            filter.next = &loc; filter.componentType = XR_SPACE_COMPONENT_TYPE_ROOM_LAYOUT_FB;
+            XrSpaceQueryInfoFB qi{ XR_TYPE_SPACE_QUERY_INFO_FB };
+            qi.queryAction = XR_SPACE_QUERY_ACTION_LOAD_FB; qi.maxResultCount = 32; qi.timeout = XR_INFINITE_DURATION;
+            qi.filter = reinterpret_cast<const XrSpaceFilterInfoBaseHeaderFB *>(&filter);
+            g.roomCheckGot = false;
+            if (check(g.querySpaces(g.session, reinterpret_cast<const XrSpaceQueryInfoBaseHeaderFB *>(&qi), &g.roomCheckQuery), "xrQuerySpacesFB (room check)"))
+                std::fprintf(stderr, "[arroomid] new session: asking the headset whether the room is still the same\n");
+            else
+            {
+                g.roomCheckQuery = 0; g.roomCheckAt = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                if (++g.roomCheckTries >= 5) { g.roomCheckPending = false; std::fprintf(stderr, "[arroomid] new session: the room check cannot be asked -- the room stays as it was read\n"); }
+            }
+        }
+        // The room in use is gone, or a room the headset did not have before appeared (Space Setup redone while the game
+        // ran): the game restarts itself and reads the room anew -- otherwise the fight stays on the old room's walls,
+        // off the real ones. Rooms only missing from the answer (the room in use still there) are not a change.
+        void roomCheckResults(XrAsyncRequestIdFB id)
+        {
+            XrSpaceQueryResultsFB res{ XR_TYPE_SPACE_QUERY_RESULTS_FB };
+            if (!check(g.retrieve(g.session, id, &res), "xrRetrieveSpaceQueryResultsFB (room check, count)") || !res.resultCountOutput) return;
+            std::vector<XrSpaceQueryResultFB> r(res.resultCountOutput, { });
+            res.resultCapacityInput = uint32_t(r.size()); res.results = r.data();
+            if (!check(g.retrieve(g.session, id, &res), "xrRetrieveSpaceQueryResultsFB (room check)") || !res.resultCountOutput) return;
+            g.roomCheckGot = true;
+            bool inUseThere = false; std::string added;
+            for (const auto &q : r)
+            {
+                if (sameUuid(q.uuid, g.roomInUse)) inUseThere = true;
+                bool known = false; for (const auto &u : g.roomSet) if (sameUuid(u, q.uuid)) { known = true; break; }
+                if (!known) { if (!added.empty()) added += ", "; added += uuidText(q.uuid); }
+            }
+            if (inUseThere && added.empty())
+            {
+                g.roomCheckPending = false;
+                std::fprintf(stderr, "[arroomid] new session: the same room (%s) -- kept\n", uuidText(g.roomInUse).c_str());
+                return;
+            }
+            std::fprintf(stderr, "[arroomid] %s new session: the ROOM CHANGED (%s%s%s) -- the game restarts to read it\n", stamp(),
+                         inUseThere ? "" : "the room in use is gone", (!inUseThere && !added.empty()) ? "; " : "",
+                         added.empty() ? "" : ("new: " + added).c_str());
+            std::fflush(stderr);
+            status("Your Quest has a new room -- the game restarts to use it.");
+            closeForExit();
+            if (const char *xd = ps2xExeDirC()) { std::string f = std::string(xd) + "/ar-restart.flag"; if (FILE *fp = std::fopen(f.c_str(), "w")) std::fclose(fp); }
+            ps2xRestartArranged();   // [artile] started from the tile: a new copy of itself
+            ps2xHardExit(42);
+        }
         void layoutResults(XrAsyncRequestIdFB id)
         {
             XrSpaceQueryResultsFB res{ XR_TYPE_SPACE_QUERY_RESULTS_FB };
@@ -363,6 +441,12 @@ namespace arxr
                     std::fprintf(stderr, "[arlayout] the headset holds %u Space Setup rooms -- %s room %u\n", g.roomCount, g.roomFinal ? "none holds the player: the nearest," : "trying", g.roomPick + 1);
                 }
                 const XrSpace room = r[g.roomPick].space;
+                g.roomSet.clear(); for (const auto &q : r) g.roomSet.push_back(q.uuid);
+                g.roomInUse = r[g.roomPick].uuid; g.haveRoomInUse = true;
+                {   // [arroomid] the room's id: a rescan / another room shows up here as a new id
+                    std::string all; for (const auto &u : g.roomSet) { if (!all.empty()) all += ", "; all += uuidText(u); }
+                    std::fprintf(stderr, "[arroomid] room %s (%u of %u on the headset: %s)\n", uuidText(g.roomInUse).c_str(), g.roomPick + 1, g.roomCount, all.c_str());
+                }
                 XrRoomLayoutFB rl{ XR_TYPE_ROOM_LAYOUT_FB };
                 if (!check(g.getRoomLayout(g.session, room, &rl), "xrGetSpaceRoomLayoutFB (count)")) { g.layoutStage = 4; return; }
                 std::vector<XrUuidEXT> walls(rl.wallUuidCountOutput);
@@ -412,7 +496,7 @@ namespace arxr
         // ---- [armesh] probe: every stored anchor with a triangle mesh component (the Space Setup's global mesh)
         void startMeshQuery()
         {
-            if (!g.haveMesh || g.meshStage != 0 || g.layoutStage != 4) return;   // after the planes: one query at a time
+            if (!g.haveMesh || g.meshStage != 0 || g.layoutStage != 4 || outdoorMode()) return;   // ([aroutdoor] an indoor room's mesh has no place outdoors)   // after the planes: one query at a time
             static XrSpaceStorageLocationFilterInfoFB loc{ XR_TYPE_SPACE_STORAGE_LOCATION_FILTER_INFO_FB };
             loc.location = XR_SPACE_STORAGE_LOCATION_LOCAL_FB;
             static XrSpaceComponentFilterInfoFB filter{ XR_TYPE_SPACE_COMPONENT_FILTER_INFO_FB };
@@ -714,6 +798,102 @@ namespace arxr
             if (highY > lowY + 1.0f && (py < lowY - 0.3f || py > highY + 0.3f)) return false;   // (only with a floor and a ceiling)
             return votes >= 3;
         }
+        // ---- [aroutdoor] Outdoor mode (PS2X_AR_OUTDOOR=1, AETHER AR window Mode: Outdoor)
+        // Outdoors there is no Space Setup room (a yard, a garage, a park), and a room from indoors would put walls where
+        // there are none. So the game makes a play area of its own: a square on the Quest's floor (the STAGE space's
+        // y = 0, the floor the Quest asked for when its boundary was drawn -- not guessed), in front of the player, with
+        // invisible edges and top. They are the fight's walls (the fighters stay inside) but hide nothing: the fighters
+        // never leave the area, and a wall hides only what is well behind it ([arocc]). It is NOT the Quest's boundary
+        // -- that stays on and is Meta's (start-ar.ps1 never pauses it in this mode). Sized from the fighters (about 5 x
+        // their height, 3 to 10 m; PS2X_AR_ZONE_M=<m> sets it), it grows / shrinks with them, and Menu held 3 s moves it
+        // in front of the player again (instead of the room scan).
+        float outdoorSide(float fighterM)
+        {
+            static const float s_m = [](){ const char *v = std::getenv("PS2X_AR_ZONE_M"); return v && v[0] ? float(std::atof(v)) : 0.0f; }();
+            const float want = s_m > 0.0f ? s_m : 5.0f * fighterM;
+            return std::max(3.0f, std::min(10.0f, std::max(want, 5.0f * fighterM)));   // (never smaller than the fighters need)
+        }
+        void placeOutdoorZone()
+        {
+            if (!outdoorMode() || !g.viewsValid) return;
+            const float hM = arRoomFighterHeightM();
+            const float side = outdoorSide(hM), top = std::max(2.5f, std::min(6.0f, 3.0f * hM));
+            const bool resized = g.outHave && std::fabs(side - g.outSide) > 0.05f;
+            if (g.outHave && !g.outMove && !resized) return;
+            if (!g.stageIsFloor)
+            {   // LOCAL space: its y = 0 is where the head was, not the ground -- no floor to stand the fight on
+                std::fprintf(stderr, "[aroutdoor] no STAGE space from the runtime: the Quest's floor is unknown\n");
+                fail("Outdoor mode needs to know where the ground is, and your Quest did not say. In the headset, set up a boundary "
+                     "here (Settings > Boundary: Stationary or Roomscale -- confirm the floor when it asks) and press Start again. "
+                     "Or choose Mode: Room or Screen.");
+            }
+            float sg[4][4], g2r[4][4], r2g[4][4], roomToStage[4][4];
+            if (g.haveFrozen) std::memcpy(roomToStage, g.frozenRoomToStage, sizeof(roomToStage));
+            else { if (!stageFromGame(sg) || !arRoomGameToRoom(g2r)) return; invertAffine(g2r, r2g); mul(sg, r2g, roomToStage); }
+            float stageToRoom[4][4] = {};
+            for (int c = 0; c < 3; ++c) for (int r = 0; r < 3; ++r) stageToRoom[c][r] = roomToStage[r][c];
+            for (int r = 0; r < 3; ++r) stageToRoom[3][r] = -(roomToStage[r][0] * roomToStage[3][0] + roomToStage[r][1] * roomToStage[3][1] + roomToStage[r][2] * roomToStage[3][2]);
+            stageToRoom[3][3] = 1;
+            const bool moving = !g.outHave || g.outMove;
+            if (moving)
+            {   // in front of the player: the player 0.5 m inside the near edge, looking along the area
+                const XrVector3f &h = g.views[0].pose.position; const XrQuaternionf &q = g.views[0].pose.orientation;
+                // the head's forward (-z) flattened onto the floor
+                float fx = -(2.0f * (q.x * q.z + q.w * q.y)), fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+                const float l = std::sqrt(fx * fx + fz * fz);
+                if (l > 0.2f) { fx /= l; fz /= l; } else { fx = g.outF[0]; fz = g.outF[1]; }   // (looking straight down: the last one)
+                g.outF[0] = fx; g.outF[1] = fz;
+                g.outC[0] = h.x + fx * (side * 0.5f - 0.5f); g.outC[1] = h.z + fz * (side * 0.5f - 0.5f);
+            }
+            const float fx = g.outF[0], fz = g.outF[1], rx = -fz, rz = fx, a = side * 0.5f;
+            const float cx = g.outC[0], cz = g.outC[1];
+            // stage-space corners of the floor square (y = 0), and the quads: floor (up), 4 edges (facing in), top (down)
+            const float cor[4][2] = { { cx - rx * a - fx * a, cz - rz * a - fz * a }, { cx + rx * a - fx * a, cz + rz * a - fz * a },
+                                      { cx + rx * a + fx * a, cz + rz * a + fz * a }, { cx - rx * a + fx * a, cz - rz * a + fz * a } };
+            std::vector<float> tris;
+            auto quad = [&](const float p[4][3], const float in[3]) {
+                // wound counter-clockwise seen from inside the area (the room code's rule): turned round if not
+                float e1[3], e2[3], n[3]; for (int k = 0; k < 3; ++k) { e1[k] = p[1][k] - p[0][k]; e2[k] = p[2][k] - p[0][k]; }
+                n[0] = e1[1] * e2[2] - e1[2] * e2[1]; n[1] = e1[2] * e2[0] - e1[0] * e2[2]; n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+                const bool flip = n[0] * in[0] + n[1] * in[1] + n[2] * in[2] < 0.0f;
+                const int ord[6] = { 0, 1, 2, 0, 2, 3 }, rev[6] = { 0, 2, 1, 0, 3, 2 };
+                for (int i = 0; i < 6; ++i)
+                {
+                    const float *v = p[flip ? rev[i] : ord[i]];
+                    for (int k = 0; k < 3; ++k) tris.push_back(stageToRoom[0][k] * v[0] + stageToRoom[1][k] * v[1] + stageToRoom[2][k] * v[2] + stageToRoom[3][k]);
+                }
+            };
+            {   const float p[4][3] = { { cor[0][0], 0, cor[0][1] }, { cor[1][0], 0, cor[1][1] }, { cor[2][0], 0, cor[2][1] }, { cor[3][0], 0, cor[3][1] } };
+                const float up[3] = { 0, 1, 0 }; quad(p, up); }
+            {   const float p[4][3] = { { cor[0][0], top, cor[0][1] }, { cor[1][0], top, cor[1][1] }, { cor[2][0], top, cor[2][1] }, { cor[3][0], top, cor[3][1] } };
+                const float dn[3] = { 0, -1, 0 }; quad(p, dn); }
+            for (int i = 0; i < 4; ++i)
+            {
+                const float *u = cor[i], *w = cor[(i + 1) % 4];
+                const float p[4][3] = { { u[0], 0, u[1] }, { w[0], 0, w[1] }, { w[0], top, w[1] }, { u[0], top, u[1] } };
+                const float in[3] = { cx - (u[0] + w[0]) * 0.5f, 0, cz - (u[1] + w[1]) * 0.5f };
+                quad(p, in);
+            }
+            if (!g.haveFrozen)
+            {
+                std::memcpy(g.frozenRoomToStage, roomToStage, sizeof(roomToStage)); g.haveFrozen = true;
+                std::memcpy(g.liveRoomToStage, roomToStage, sizeof(roomToStage)); std::memcpy(g.roomTarget, roomToStage, sizeof(roomToStage)); g.haveLive = true;
+                g.havePend = g.gliding = false; g.nextWatch = 0.0; g.lastTakeT = -1.0; g.reanchorPending = false; g.roomRefs.clear();
+            }
+            // a new place: the fight is placed anew there (both fighters to their start points); a new size only: built
+            // again around the same fight
+            if (moving && g.outHave) arRoomReplaceLayout(tris.data(), tris.size() / 9); else arRoomAddLayout(tris.data(), tris.size() / 9);
+            arRoomAddFurniture(nullptr, 0);
+            std::fprintf(stderr, "[aroutdoor] %s play area: %.1f x %.1f m, %.1f m high, on the Quest's floor, centre stage (%.2f %.2f), facing (%.2f %.2f) -- fighters %.0f cm\n",
+                         !g.outHave ? "the" : moving ? "moved the" : "resized the", side, side, top, cx, cz, fx, fz, hM * 100.0f);
+            if (!g.outHave)
+                status("Outdoor mode: the fight is in a play area in front of you -- the Quest's own boundary stays on. To move it: hold Menu for 3 s where you want it.");
+            else if (moving)
+                status("Outdoor mode: the play area moved in front of you.");
+            g.outHave = true; g.outMove = false; g.outSide = side; g.outH = hM;
+            g.layoutStage = 4;
+            if (const char *xd = ps2xExeDirC()) { std::string f = std::string(xd) + "/ar-layout.ready"; if (FILE *fp = std::fopen(f.c_str(), "w")) std::fclose(fp); }
+        }
         void processPlanes()
         {
             if (g.layoutStage != 3) return;
@@ -849,6 +1029,13 @@ namespace arxr
             if (!tris.empty())
             {
                 std::memcpy(g.frozenRoomToStage, roomToStage, sizeof(roomToStage)); g.haveFrozen = true; arRoomAddLayout(tris.data(), tris.size() / 9);
+                {   // [arroomid] the room's shape in short (room space): another room reads differently here
+                    float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f };
+                    for (size_t i = 0; i + 2 < tris.size(); i += 3)
+                        for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], tris[i + k]); hi[k] = std::max(hi[k], tris[i + k]); }
+                    std::fprintf(stderr, "[arroomid] room %s shape: %.2f x %.2f m, %.2f m high, %zu triangles, %zu furniture boxes\n",
+                                 g.haveRoomInUse ? uuidText(g.roomInUse).c_str() : "(no id)", hi[0] - lo[0], hi[2] - lo[2], hi[1] - lo[1], tris.size() / 9, furn.size() / 11);
+                }
                 // the furniture after the walls (release review 31.10.): handed over first, a frame could build a room of
                 // furniture tops only, and its made-up centre became the arena's for the real room -- the fight in the air
                 arRoomAddFurniture(furn.data(), furn.size() / 11); std::fprintf(stderr, "[arfurn] %zu furniture boxes from the Space Setup\n", furn.size() / 11);
@@ -1055,6 +1242,7 @@ namespace arxr
                         }
                         ev = { XR_TYPE_EVENT_DATA_BUFFER }; continue;
                     }
+                    if (g.roomCheckQuery && e.requestId == g.roomCheckQuery) { roomCheckResults(e.requestId); ev = { XR_TYPE_EVENT_DATA_BUFFER }; continue; }   // [arroomid] (first: an old session's id can repeat)
                     if (g.layoutStage && (e.requestId == g.layoutQuery || e.requestId == g.planeQuery)) { layoutResults(e.requestId); ev = { XR_TYPE_EVENT_DATA_BUFFER }; continue; }
                     if (g.meshStage == 1 && e.requestId == g.meshQuery) { meshResults(e.requestId); ev = { XR_TYPE_EVENT_DATA_BUFFER }; continue; }
                     XrSpaceQueryResultsFB res{ XR_TYPE_SPACE_QUERY_RESULTS_FB };
@@ -1094,6 +1282,16 @@ namespace arxr
                                 g.reanchorPending = false;
                                 std::fprintf(stderr, "[aranchor] %s WARNING new session: the headset did not give the room's anchors back -- the room stays where it was and can sit off the real walls (press Stop, then Start, to read it anew)\n", stamp());
                             }
+                        }
+                        ev = { XR_TYPE_EVENT_DATA_BUFFER }; continue;
+                    }
+                    if (g.roomCheckQuery && e.requestId == g.roomCheckQuery)
+                    {   // [arroomid] the check ended: no rooms in the answer (the headset still finding itself) -> again a few times
+                        g.roomCheckQuery = 0;
+                        if (g.roomCheckPending && !g.roomCheckGot)
+                        {
+                            if (++g.roomCheckTries < 10) { std::fprintf(stderr, "[arroomid] new session: no rooms in the answer yet (%d) -- asking again\n", int(e.result)); g.roomCheckAt = std::chrono::steady_clock::now() + std::chrono::seconds(3); }
+                            else { g.roomCheckPending = false; std::fprintf(stderr, "[arroomid] new session: the headset named no rooms -- the room stays as it was read\n"); }
                         }
                         ev = { XR_TYPE_EVENT_DATA_BUFFER }; continue;
                     }
@@ -1322,8 +1520,13 @@ namespace arxr
                         s_sizeDir = sizeDir;
                         static auto s_since = std::chrono::steady_clock::time_point{};
                         const bool held = btn[4] && !grip[0] && !grip[1] && !selectNow[0] && !selectNow[1] && !g.resizedThisHold && sizeDir == 0;
-                        if (!held) s_since = {};
+                        static bool s_moved = false;   // [aroutdoor] one move per hold
+                        if (!held) { s_since = {}; s_moved = false; }
                         else if (s_since == std::chrono::steady_clock::time_point{}) s_since = std::chrono::steady_clock::now();
+                        else if (outdoorMode() && std::chrono::steady_clock::now() - s_since > std::chrono::seconds(3))
+                        {   // [aroutdoor] no room to scan outdoors: the play area moves in front of the player (no restart)
+                            if (!s_moved) { s_moved = true; g.outMove = true; std::fprintf(stderr, "[aroutdoor] long press: moving the play area in front of the player\n"); }
+                        }
                         else if (std::chrono::steady_clock::now() - s_since > std::chrono::seconds(3))
                         {
                             std::fprintf(stderr, "[arrescan] RESCAN asked (long press): leaving for the room scan\n"); std::fflush(stderr);
@@ -1961,7 +2164,8 @@ namespace arxr
         g.lastCreate = xrCreateSession(g.inst, &sci, &g.session);
         if (!check(g.lastCreate, "xrCreateSession")) { g.session = XR_NULL_HANDLE; return false; }
         XrReferenceSpaceCreateInfo rs{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO }; rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE; rs.poseInReferenceSpace.orientation.w = 1;
-        if (!XR_SUCCEEDED(xrCreateReferenceSpace(g.session, &rs, &g.stage)))
+        g.stageIsFloor = XR_SUCCEEDED(xrCreateReferenceSpace(g.session, &rs, &g.stage));
+        if (!g.stageIsFloor)
         { rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL; if (!check(xrCreateReferenceSpace(g.session, &rs, &g.stage), "xrCreateReferenceSpace")) return false; }
         {   // [arhold] the head (VIEW space): its real pose at the PC's now tells whether it is still
             XrReferenceSpaceCreateInfo vs{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO }; vs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW; vs.poseInReferenceSpace.orientation.w = 1;
@@ -2068,6 +2272,10 @@ namespace arxr
             g.reanchorPending = !g.roomRefs.empty(); g.reanchorQuery = 0; g.reanchorTries = 0; g.reanchorAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         }
         else g.roomRefs.clear();
+        // [arroomid] a room in use: the new session asks whether it is still the headset's room (Space Setup can have been
+        // redone while Link was away)
+        g.roomCheckPending = g.haveFrozen && g.haveRoomInUse; g.roomCheckQuery = 0; g.roomCheckTries = 0; g.roomCheckGot = false;
+        g.roomCheckAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         g.running = false; g.inFrame = false; g.viewsValid = false; g.sstate = XR_SESSION_STATE_UNKNOWN;
         g.queried = false; g.queryTries = 0; g.anchorValid = false; g.locateFails = 0;
         if (g.layoutStage != 4) { g.layoutStage = 0; g.layoutTries = 0; g.noRoomTries = 0; g.roomReadSec = 0.0; g.roomsTried.clear(); g.nearestDist = 1e9f; g.roomFinal = false; }   // a room read already stays (the fit is frozen in stage space); a new session reads it anew
@@ -2250,7 +2458,7 @@ namespace arxr
                        (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT);
         noteTracking(g.viewsValid, viewsResult, n, vs.viewStateFlags);
         trackHead();
-        startReanchor();
+        startReanchor(); startRoomCheck();
         if (g.anchor)
         {
             XrSpaceLocation loc{ XR_TYPE_SPACE_LOCATION };
@@ -2260,7 +2468,7 @@ namespace arxr
             else if (!g.anchorValid && (++g.locateFails % 300) == 1) std::fprintf(stderr, "[arxr] scan anchor not locatable yet (flags 0x%llx)\n", (unsigned long long)loc.locationFlags);
         }
         followRoom();
-        startLayoutQuery(); processPlanes(); startMeshQuery(); processMesh();
+        startLayoutQuery(); processPlanes(); placeOutdoorZone(); startMeshQuery(); processMesh();
         if (g.viewsValid) updatePlacement();
         return g.viewsValid;
     }

@@ -165,8 +165,16 @@ Help > Controller guide > Quest recordings opens the recording details.
 Press **Start** in the AETHER AR window first, then put the headset on and turn on **Link** (Quick Settings > Link;
 or Air Link). The game appears in the headset by itself; it waits up to 5 minutes. In the AETHER AR window:
 
-- **Mode**: *Room* (the fighters in your room) or *Screen* (the whole game on a big floating screen, e.g. for the
-  story mode).
+- **Mode**: *Room* (the fighters in your room), *Screen* (the whole game on a big floating screen, e.g. for the
+  story mode) or *Outdoor* (see below).
+- **Outdoor mode** (a yard, a garage, a park -- anywhere without a Space Setup room): the fight gets a play area on the
+  ground in front of you, about 5 x the fighters' height across (3 to 10 m). Its edges are invisible walls that keep
+  the fighters in; they are not a safety boundary. The ground is the floor your Quest knows from its boundary set-up,
+  so set up a boundary where you play (Stationary or Roomscale) and confirm the floor when the Quest asks. The Quest's
+  boundary always stays on in this mode, whatever the boundary option says. To move the play area: face where you
+  want it and hold Menu for 3 s (no restart, the fight starts again there). The size slider works as in Room mode
+  and the play area grows or shrinks with it. Look out for people, pets, slopes and things on the ground -- the game
+  does not see them.
 - **Fighter size** (Room mode): a slider from 20 cm (the classic) to 1.8 m (life-size), in 12 steps: 20, 25 and 30 cm
   fight on your desk; 40, 50, 60, 75 and 90 cm, 1.05, 1.2, 1.5 and 1.8 m on the floor. Everything grows together --
   moves, beams, knockback, flying -- so fights play the same at every size; the line under the slider says how much
@@ -174,8 +182,9 @@ or Air Link). The game appears in the headset by itself; it waits up to 5 minute
   push the **right stick up** (bigger) or **down** (smaller), one step per push. No restart; the slider follows a size
   chosen in the headset.
 - **Room**: the Quest's own room from Space Setup (automatic).
-- **Turn the Quest boundary off while playing**: needs USB debugging on the Quest (developer mode). Without it the
-  game still runs.
+- **Turn the Quest boundary off while playing** (off unless you tick it): needs USB debugging on the Quest
+  (developer mode). Without it the game still runs. With it ticked the Quest does not warn you before you walk into a
+  wall or furniture -- leave it off when you move around, change rooms or play somewhere new.
 - **Quick start**: no logos and no opening movie, straight to *New Game* / *Continue*. Off: the intro plays.
 - **Link passthrough edge fix** (on): no black shadow behind the fighters. A Meta Horizon Link setting for your
   Windows user; Link restarts once at the next Start when it changes.
